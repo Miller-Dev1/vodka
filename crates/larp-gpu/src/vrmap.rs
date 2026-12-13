@@ -51,8 +51,20 @@ struct Sent {
     unknown_lists: usize,
 }
 
+/// One camera the frame draws with: the per-view blocks whose rotation,
+/// position and projection agree (to about a millimetre).
+struct Camera {
+    binds: u32,
+    blocks: HashSet<u64>,
+    /// In a buffer the GPU owns (`crate::regions::touches_taken`): a change
+    /// to it must be made on the card's copy, not in title memory.
+    taken: u32,
+    sample: [f32; 120],
+}
+
 #[derive(Default)]
 struct State {
+    cameras: HashMap<u64, Camera>,
     number: u32,
     lists: HashMap<usize, ListCount>,
     upscaler_lists: HashSet<usize>,
@@ -106,16 +118,27 @@ fn key(list: &windows::Win32::Graphics::Direct3D12::ID3D12GraphicsCommandList) -
 pub(crate) fn bound(list: &crate::host::HostList, compute: bool, views: &[(u64, u32)]) {
     let k = key(&list.list);
     let mut blocks = Vec::new();
+    let mut seen = Vec::new();
     for &(address, size) in views {
         if size < 0x1E0 {
             continue;
         }
         let mut bytes = [0u8; 0x1E0];
-        if crate::host::read_into(address as *const u8, &mut bytes) && crate::camfind::is_view_block(&bytes) {
+        // `read_title`: blocks inside buffers the GPU owns are read too,
+        // without the stale-read report (a map only classifies them).
+        if crate::host::read_title(address as *const u8, &mut bytes) && crate::camfind::is_view_block(&bytes) {
             blocks.push(address);
+            let taken = crate::regions::touches_taken(address as usize, bytes.len());
+            seen.push((camera_key(&bytes), address, taken, floats(&bytes)));
         }
     }
     let mut s = held();
+    for (k, address, taken, sample) in seen {
+        let c = s.cameras.entry(k).or_insert_with(|| Camera { binds: 0, blocks: HashSet::new(), taken: 0, sample });
+        c.binds += 1;
+        c.blocks.insert(address);
+        c.taken += u32::from(taken);
+    }
     let c = s.lists.entry(k).or_default();
     if compute {
         c.compute += 1;
@@ -126,6 +149,26 @@ pub(crate) fn bound(list: &crate::host::HostList, compute: bool, views: &[(u64, 
         c.view_binds += 1;
         c.views.extend(blocks);
     }
+}
+
+fn floats(bytes: &[u8]) -> [f32; 120] {
+    let mut out = [0.0f32; 120];
+    for (i, v) in out.iter_mut().enumerate() {
+        *v = f32::from_le_bytes([bytes[4 * i], bytes[4 * i + 1], bytes[4 * i + 2], bytes[4 * i + 3]]);
+    }
+    out
+}
+
+/// The camera of a per-view block: its rotation (+0x80), position about
+/// its tile (+0xD0) and projection (+0x40), rounded.
+fn camera_key(bytes: &[u8]) -> u64 {
+    let f = floats(bytes);
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for i in (0x40 / 4..0x80 / 4).chain(0x80 / 4..0xB0 / 4).chain(0xD0 / 4..0xDC / 4) {
+        let q = (f[i] * 1000.0).round() as i64;
+        h = (h ^ q as u64).wrapping_mul(0x100_0000_01b3);
+    }
+    h
 }
 
 /// The upscaler's dispatch was recorded on `list` (`crate::vr::dispatched`).
@@ -255,6 +298,40 @@ fn report(s: &State) {
         after.len(),
         upscaler_at.is_some()
     );
+    let mut cams: Vec<&Camera> = s.cameras.values().collect();
+    cams.sort_by(|a, b| b.binds.cmp(&a.binds));
+    tracing::warn!(
+        "VR MAP {}: {} distinct cameras (per-view blocks grouped by rotation, position and projection); by binds:",
+        s.number,
+        cams.len()
+    );
+    for (i, c) in cams.iter().take(16).enumerate() {
+        let f = &c.sample;
+        // Projection at +0x40 (row vectors): perspective has [2][3] = +-1
+        // and [3][3] = 0; orthographic [3][3] = 1.
+        let p = |r: usize, k: usize| f[0x40 / 4 + 4 * r + k];
+        let ortho = (p(3, 3) - 1.0).abs() < 1e-3;
+        let hfov = if ortho || p(0, 0) <= 0.0 { 0.0 } else { 2.0 * (1.0 / p(0, 0)).atan().to_degrees() };
+        let vfov = if ortho || p(1, 1) <= 0.0 { 0.0 } else { 2.0 * (1.0 / p(1, 1)).atan().to_degrees() };
+        let fwd = [f[0xA0 / 4], f[0xA0 / 4 + 1], f[0xA0 / 4 + 2]];
+        let pos = [f[0xD0 / 4], f[0xD0 / 4 + 1], f[0xD0 / 4 + 2]];
+        tracing::warn!(
+            "VR MAP {}: camera {i:2}: binds {:5}, blocks {:3} ({} binds in GPU-owned buffers), {} fov {:.1}x{:.1} deg, axis 3 ({:.2}, {:.2}, {:.2}), position in tile ({:.2}, {:.2}, {:.2})",
+            s.number,
+            c.binds,
+            c.blocks.len(),
+            c.taken,
+            if ortho { "orthographic" } else { "perspective" },
+            hfov,
+            vfov,
+            fwd[0],
+            fwd[1],
+            fwd[2],
+            pos[0],
+            pos[1],
+            pos[2]
+        );
+    }
     let mut all_views: HashSet<u64> = HashSet::new();
     for c in s.lists.values() {
         all_views.extend(c.views.iter().copied());
