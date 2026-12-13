@@ -1,0 +1,29 @@
+# Leonida VR headset settings, read live about twice a second.
+vr = on            # off closes the headset session; the game keeps running
+screen = frame     # room: fixed in the room | head: locked to the head | frame: follows the head without lag
+distance = 2.5     # metres to the screen
+width = 3.81       # metres, fit (game's field of view), or auto; 3.81 = fit at 2.5 m
+height = 0         # metres up (+) or down (-)
+look = game        # game: your head turns the game camera | block: old glitchy way | off
+yaw = 1
+pitch = 1
+roll = 0
+recenter = 1       # change the number to recentre
+srgb = on          # headset image format
+colour = on        # colour controls below (off: plain copy)
+brightness = 0
+contrast = 1.25
+saturation = 1.45
+gamma = 1.1
+scale = 1          # headset image size against the game picture (run the game at 1920x1080)
+
+# Stereo (patches 0012-0016): two eyes from the game's depth
+stereo = on        # off | on | swap (eyes swapped)
+ipd = 0.064        # metres between the eyes
+depth = 1          # strength (1 = true scale)
+closest = 0.5      # metres: nothing is taken as nearer (higher = cleaner but flatter up close)
+method = fast      # fast: smooth edges | search: exact edges, slower, sparkles
+steps = 16
+hud = flat         # flat: keep the HUD on the screen (needs the HUD-less capture) | warp
+view = picture     # depth: show the distance the pass reads (checking)
+dump = 0           # change the number to save both eyes and the depth beside this file

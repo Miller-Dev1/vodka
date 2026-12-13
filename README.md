@@ -1,3 +1,5 @@
+> **This is a fork of [VODKA](https://github.com/skuza-oss/vodka) with the experimental Leonida VR headset patch.** See [leonida-vr/README.md](leonida-vr/README.md) for the VR test builds. Everything below is VODKA's own README; report non-VR problems with this build here, not to VODKA.
+
 # VODKA
 
 **[💬 Join VODKA on Fluxer](https://fluxer.gg/KWtkSeP9)** · **[☕ Support on Ko-fi](https://ko-fi.com/skuza)**

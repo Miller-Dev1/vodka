@@ -1,0 +1,3 @@
+# Keep the setup script byte-for-byte CRLF in the repository, so a raw
+# download from GitHub still runs cleanly in cmd.exe.
+*.bat -text
