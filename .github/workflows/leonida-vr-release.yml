@@ -36,6 +36,10 @@ jobs:
           rustup show active-toolchain
           rustc --version
 
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: leonida-vr-x86_64-pc-windows-msvc
+
       - name: Find dxc in the Windows SDK
         run: |
           $dxc = Get-ChildItem 'C:\Program Files (x86)\Windows Kits\10\bin' -Recurse -Filter dxc.exe -ErrorAction SilentlyContinue |
@@ -74,7 +78,27 @@ jobs:
           $pkg = 'dist\leonida-vr'
           New-Item -ItemType Directory -Force $pkg | Out-Null
           Copy-Item "$out\vodka.exe" $pkg
-          Copy-Item "$out\shader-replace" $pkg -Recurse
+          # build.rs writes the replacement shaders to target\shader-replace
+          # (not beside the exe when --target is given). Package them as
+          # scripts\build-release.ps1 does: only well-formed names, the one
+          # Blackwell nvidia-od variant, and none listed in RETIRED.
+          $rs = Get-Content -Raw 'crates\larp-gpu\src\retired_shaders.rs'
+          $block = [regex]::Match(($rs -replace '(?m)//.*$', ''), '(?ms)^[ \t]*const RETIRED:\s*&\[&str\]\s*=\s*&\[(.*?)\];')
+          if (-not $block.Success) { throw 'RETIRED shader list not found' }
+          $retired = [regex]::Matches($block.Groups[1].Value, '"([0-9a-f]{16}\.(?:compute|pixel|vertex|mesh))"') | ForEach-Object { $_.Groups[1].Value }
+          $shaders = 'target\shader-replace'
+          New-Item -ItemType Directory -Force "$pkg\shader-replace\nvidia-od" | Out-Null
+          $kept = 0
+          foreach ($f in Get-ChildItem $shaders -File) {
+            if ($f.Name -notmatch '^[0-9a-f]{16}\.(compute|pixel|vertex|mesh)\.(dxil|views|interface)$') { continue }
+            if ($retired -contains [IO.Path]::GetFileNameWithoutExtension($f.Name)) { continue }
+            Copy-Item $f.FullName "$pkg\shader-replace\"
+            $kept++
+          }
+          $od = "$shaders\nvidia-od\191ecaed66eea3b1.compute.dxil"
+          if (Test-Path $od) { Copy-Item $od "$pkg\shader-replace\nvidia-od\" } else { Remove-Item "$pkg\shader-replace\nvidia-od" }
+          if ($kept -lt 1) { throw 'no replacement shaders were built' }
+          Write-Host "Packaged $kept replacement shader files ($($retired.Count) retired left out)"
           Copy-Item $env:LOADER $pkg
           Copy-Item 'leonida-vr\vr.example.txt' "$pkg\vr.example.txt"
           @(
