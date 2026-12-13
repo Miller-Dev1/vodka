@@ -25,7 +25,7 @@ int xrb_poll(int *is_running, int *space_changed);
 int xrb_wait(int64_t *display_time, int *should_render, float pose[7], int *pose_valid);
 int xrb_acquire(uint32_t *index);
 int xrb_release(void);
-int xrb_end(int64_t display_time, int show, int in_view, const float pose[7], const float size[2], uint32_t width, uint32_t height, int stereo);
+int xrb_end(int64_t display_time, int show, int in_view, const float pose[7], const float *pose_right, const float size[2], uint32_t width, uint32_t height, int stereo);
 void xrb_request_exit(void);
 void xrb_close(void);
 
@@ -134,7 +134,7 @@ int main(int argc, char **argv) {
             show = 1;
         }
         float at[7] = {0, 0, 0, 1, 0, 0, -1.5f}, size[2] = {1.6f, 0.9f};
-        if (!xrb_end(t, show, 1, at, size, W, H, 0)) FAIL("end: %s", xrb_error());
+        if (!xrb_end(t, show, 1, at, NULL, size, W, H, 0)) FAIL("end: %s", xrb_error());
         if (show) shown++; else skipped++;
     }
     if (!began) FAIL("the session never started running (is the headset awake?)");

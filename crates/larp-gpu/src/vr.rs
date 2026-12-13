@@ -118,6 +118,8 @@ pub struct Settings {
     pub camdump: String,
     /// Alternating eyes: half the eye distance, then the motion factor (`crate::camfind::set_alternate`).
     pub alternate: String,
+    /// Alternating eyes: an upscaler history per eye (`crate::camfind::set_eye_history`).
+    pub eyehistory: String,
     pub view_depth: bool,
     pub srgb: bool,
     pub colour: bool,
@@ -155,6 +157,7 @@ impl Default for Settings {
             eye: String::new(),
             camdump: String::new(),
             alternate: String::new(),
+            eyehistory: String::new(),
             view_depth: false,
             srgb: true,
             colour: true,
@@ -236,6 +239,7 @@ pub fn parse(text: &str) -> Settings {
             "eye" => s.eye = value.clone(),
             "camdump" => s.camdump = value.clone(),
             "alternate" => s.alternate = value.clone(),
+            "eyehistory" => s.eyehistory = value.clone(),
             "view" => s.view_depth = v == "depth",
             "srgb" => s.srgb = switch(v).unwrap_or(s.srgb),
             "colour" | "color" => s.colour = switch(v).unwrap_or(s.colour),
@@ -577,6 +581,10 @@ static EYE_MISSES: AtomicU64 = AtomicU64::new(0);
 static EYE_HITS: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
 /// The newest picture of each eye.
 static LATEST_EYES: Mutex<[Option<Com<Latest>>; 2]> = Mutex::new([None, None]);
+/// The head looks of the two eye pictures last drawn into the headset image
+/// (alternating eyes): each eye's quad is placed where its own picture was
+/// drawn looking, and the runtime turns it with the head from there.
+static DRAWN_EYE_LOOKS: Mutex<Option<[Option<Look>; 2]>> = Mutex::new(None);
 static BARE_AT_PRESENT: Mutex<Option<Com<ID3D12Resource>>> = Mutex::new(None);
 static DEPTH_COPIED: AtomicU64 = AtomicU64::new(0);
 /// The pass's constants for each eye (its first column), last drawn.
@@ -924,7 +932,17 @@ unsafe extern "C" {
     fn xrb_wait(time: *mut i64, should_render: *mut i32, pose: *mut f32, pose_valid: *mut i32) -> i32;
     fn xrb_acquire(index: *mut u32) -> i32;
     fn xrb_release() -> i32;
-    fn xrb_end(time: i64, show: i32, in_view: i32, pose: *const f32, size: *const f32, width: u32, height: u32, stereo: i32) -> i32;
+    fn xrb_end(
+        time: i64,
+        show: i32,
+        in_view: i32,
+        pose: *const f32,
+        pose_right: *const f32,
+        size: *const f32,
+        width: u32,
+        height: u32,
+        stereo: i32,
+    ) -> i32;
     fn xrb_request_exit();
     fn xrb_close();
 }
@@ -1434,6 +1452,9 @@ fn run() {
             if next.alternate != settings.alternate && !next.alternate.is_empty() {
                 crate::camfind::set_alternate(&next.alternate);
             }
+            if next.eyehistory != settings.eyehistory && !next.eyehistory.is_empty() {
+                crate::camfind::set_eye_history(&next.eyehistory);
+            }
             if next.camdump != settings.camdump && !settings.camdump.is_empty() {
                 crate::camfind::arm_dump();
             }
@@ -1932,6 +1953,7 @@ fn frame(s: &mut Session, settings: &Settings) -> Result<(), String> {
     let latest = LATEST.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|l| l.0.clone());
     let mut show = false;
     let mut layer = [0f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0];
+    let mut layer_right: Option<[f32; 7]> = None;
     let mut size = [1f32, 1.0];
     let in_view = settings.screen == Screen::Head;
     if render != 0
@@ -1955,6 +1977,18 @@ fn frame(s: &mut Session, settings: &Settings) -> Result<(), String> {
             },
         };
         show = copy_to_chain(s, latest, settings, size[0])?;
+        // Leonida VR alternating eyes: the right eye's quad where its own
+        // picture was drawn looking (the left's in `layer`).
+        if settings.screen == Screen::Frame
+            && let Some(looks) = *DRAWN_EYE_LOOKS.lock().unwrap_or_else(|e| e.into_inner())
+        {
+            let at = |l: Option<Look>| match l {
+                Some(l) => place(quat_from(centre_yaw + l.turn[0], l.turn[1], l.turn[2]), l.position),
+                None => place(quat_from(centre_yaw, 0.0, 0.0), centre_pos),
+            };
+            layer = at(looks[0]);
+            layer_right = Some(at(looks[1]));
+        }
         if settings.dump != s.dump {
             s.dump = settings.dump.clone();
             s.dumps += 1;
@@ -1974,7 +2008,8 @@ fn frame(s: &mut Session, settings: &Settings) -> Result<(), String> {
     // SAFETY: plain values and pointers into our locals.
     let (w, h) = s.chain.as_ref().map(|c| c.size).unwrap_or((1, 1));
     let two = s.chain.as_ref().is_some_and(|c| c.made_for.5);
-    if unsafe { xrb_end(time, i32::from(show), i32::from(in_view), layer.as_ptr(), size.as_ptr(), w, h, i32::from(two)) } == 0 {
+    let right_ptr = layer_right.as_ref().map_or(std::ptr::null(), |r| r.as_ptr());
+    if unsafe { xrb_end(time, i32::from(show), i32::from(in_view), layer.as_ptr(), right_ptr, size.as_ptr(), w, h, i32::from(two)) } == 0 {
         return Err(error());
     }
     if show {
@@ -2272,6 +2307,7 @@ fn copy_to_chain(s: &mut Session, latest: &Latest, settings: &Settings, quad_wid
                 } else {
                     None
                 };
+                *DRAWN_EYE_LOOKS.lock().unwrap_or_else(|e| e.into_inner()) = alt.as_ref().map(|(l, r)| [l.look, r.look]);
                 let draw = |rtv: D3D12_CPU_DESCRIPTOR_HANDLE, eyes: &[Eye]| match &alt {
                     Some((l, r)) => {
                         let half = size.0 / 2;

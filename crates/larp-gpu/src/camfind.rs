@@ -370,6 +370,23 @@ pub(crate) fn alternate_unjittered() -> u64 {
     ALT_UNJITTERED.load(Ordering::Relaxed)
 }
 
+static EYE_HISTORY_BITS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// `eyehistory` in vr.txt: 0 off (one upscaler history for both eyes), else
+/// a history per eye with the motion vectors times this (a history per eye
+/// is two game frames old, the vectors one).
+pub(crate) fn set_eye_history(text: &str) {
+    let v = text.split_whitespace().next().and_then(|w| w.parse::<f32>().ok()).filter(|v| v.is_finite()).unwrap_or(0.0).clamp(0.0, 4.0);
+    EYE_HISTORY_BITS.store(v.to_bits(), Ordering::Relaxed);
+    tracing::warn!("VR EXPERIMENT: upscaler history per eye {}", if v > 0.0 { format!("on, motion vectors x{v}") } else { "off".into() });
+}
+
+/// The motion vectors' factor when alternating eyes keep a history per eye.
+pub(crate) fn eye_history() -> Option<f32> {
+    let v = f32::from_bits(EYE_HISTORY_BITS.load(Ordering::Relaxed));
+    (v > 0.0 && alternate_on()).then_some(v)
+}
+
 /// Whether alternating eyes is on.
 pub(crate) fn alternate_on() -> bool {
     ALT_ON.load(Ordering::Relaxed)

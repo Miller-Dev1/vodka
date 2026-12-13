@@ -322,9 +322,10 @@ int xrb_release(void) {
 /* Ends the frame begun by `xrb_wait`. With `show`, one quad layer of the
  * whole `width`×`height` swapchain image: `in_view` puts it in the VIEW
  * space (locked to the head), else in LOCAL. `pose` as in `xrb_wait`;
- * `size` its width and height in metres. */
-int xrb_end(int64_t display_time, int show, int in_view, const float pose[7], const float size[2], uint32_t width,
-            uint32_t height, int stereo) {
+ * `pose_right`, when not NULL, places the right eye's quad (stereo) on its
+ * own; `size` its width and height in metres. */
+int xrb_end(int64_t display_time, int show, int in_view, const float pose[7], const float *pose_right, const float size[2],
+            uint32_t width, uint32_t height, int stereo) {
     if (!frame_begun) return 0;
     frame_begun = 0;
     XrCompositionLayerQuad quad = {XR_TYPE_COMPOSITION_LAYER_QUAD};
@@ -355,6 +356,15 @@ int xrb_end(int64_t display_time, int show, int in_view, const float pose[7], co
         right.eyeVisibility = XR_EYE_VISIBILITY_RIGHT;
         right.subImage.imageRect.offset.x = (int32_t)(width / 2);
         right.subImage.imageRect.extent.width = (int32_t)(width / 2);
+        if (pose_right) {
+            right.pose.orientation.x = pose_right[0];
+            right.pose.orientation.y = pose_right[1];
+            right.pose.orientation.z = pose_right[2];
+            right.pose.orientation.w = pose_right[3];
+            right.pose.position.x = pose_right[4];
+            right.pose.position.y = pose_right[5];
+            right.pose.position.z = pose_right[6];
+        }
     }
     const XrCompositionLayerBaseHeader *layers[2] = {(const XrCompositionLayerBaseHeader *)&quad,
                                                      (const XrCompositionLayerBaseHeader *)&right};

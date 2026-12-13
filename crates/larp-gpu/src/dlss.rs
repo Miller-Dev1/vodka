@@ -960,6 +960,12 @@ struct Context {
     feature: Mutex<FeatureSlot>,
     rr_feature: Mutex<FeatureSlot>,
     dispatches: AtomicU64,
+    /// Leonida VR alternating eyes with a history per eye
+    /// (`crate::camfind::eye_history`): the right eye's feature, and each
+    /// eye's own dispatch count (a feature evaluated every other dispatch
+    /// would otherwise be reset each time).
+    right_feature: Mutex<FeatureSlot>,
+    eye_dispatches: [AtomicU64; 2],
     /// Made for FSR: the runtime's side ([`crate::fsr`]); none, for DLSS.
     fsr: Option<crate::fsr::Context>,
     /// Made for XeSS: the runtime's side ([`crate::xess`]).
@@ -969,6 +975,7 @@ struct Context {
 /// Since the start: features made and released, the detour's answers that
 /// were not the title's.
 static CREATED: AtomicU64 = AtomicU64::new(0);
+static EYE_HISTORY_USED: AtomicU64 = AtomicU64::new(0);
 static RELEASED: AtomicU64 = AtomicU64::new(0);
 static FORCED: AtomicU64 = AtomicU64::new(0);
 /// Since the last report: evaluations, failed evaluations or creations,
@@ -1112,6 +1119,8 @@ pub extern "system" fn create_context(context: *mut *mut c_void, desc: *const u8
         feature: Mutex::default(),
         rr_feature: Mutex::default(),
         dispatches: AtomicU64::new(0),
+        right_feature: Mutex::default(),
+        eye_dispatches: [AtomicU64::new(0), AtomicU64::new(0)],
         fsr,
         xess,
     };
@@ -1884,7 +1893,24 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             if !crate::rr::ready() && release_idle(&ctx.rr_feature) {
                 crate::rr::release_guides();
             }
-            let (feature, made) = ensure_feature(ngx, ctx, &ctx.feature, raw, render, request);
+            // Leonida VR: with alternating eyes and a history per eye, each
+            // eye's frames go to a feature of their own, counted on their own.
+            let per_eye = crate::camfind::eye_history().and_then(|mv| crate::camfind::eye_for_jitter(jitter, render).map(|e| (e, mv)));
+            let (slot, dispatch, scale) = match per_eye {
+                Some((eye, mv)) => (
+                    if eye == 0 { &ctx.feature } else { &ctx.right_feature },
+                    ctx.eye_dispatches[usize::from(eye)].fetch_add(1, Relaxed) + 1,
+                    [if scale[0] == 0.0 { mv } else { scale[0] * mv }, if scale[1] == 0.0 { mv } else { scale[1] * mv }],
+                ),
+                None => (&ctx.feature, dispatch, scale),
+            };
+            if per_eye.is_some() {
+                let n = EYE_HISTORY_USED.fetch_add(1, Relaxed) + 1;
+                if n == 1 || n % 1200 == 0 {
+                    tracing::warn!("VR EXPERIMENT: DLSS: {n} frames upscaled with a history per eye");
+                }
+            }
+            let (feature, made) = ensure_feature(ngx, ctx, slot, raw, render, request);
             let Some(feature) = feature else {
                 if made {
                     state.after_foreign(list);
