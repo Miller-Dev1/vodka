@@ -10249,6 +10249,8 @@ impl Host {
             unsafe { crate::residency::execute(&self.queues[queue], lists) };
             // Leonida VR: the frame map (`crate::vrmap`).
             crate::vrmap::sent(queue, self.queues[queue].as_raw() as usize, lists);
+            // Leonida VR: the identity replay (`crate::vrreplay`).
+            crate::vrreplay::sent(&self.device, &self.queues, queue, lists);
         }
         #[cfg(feature = "diagnostics")]
         {
@@ -10289,6 +10291,8 @@ impl Host {
                     unsafe { crate::residency::execute(&self.queues[queue], &lists[a..b]) };
                     // Leonida VR: the frame map (`crate::vrmap`).
                     crate::vrmap::sent(queue, self.queues[queue].as_raw() as usize, &lists[a..b]);
+                    // Leonida VR: the identity replay (`crate::vrreplay`).
+                    crate::vrreplay::sent(&self.device, &self.queues, queue, &lists[a..b]);
                     marks.push(self.signal(submitted, queue)?);
                     crate::queues::marked(queue);
                     start = b;

@@ -24,6 +24,8 @@
 //!                        # the depth beside this file (to check stereo)
 //! map = 0                # change the value to write one frame's map of the
 //!                        # title's submissions to the log (`crate::vrmap`)
+//! replay = 0             # change the value to run one frame's world a second
+//!                        # time, unchanged (`crate::vrreplay`; can crash)
 //! srgb = on              # the headset image's format (off: linear)
 //! colour = on            # draw the picture with the colour controls below
 //!                        # (off: a plain copy at full size)
@@ -103,6 +105,8 @@ pub struct Settings {
     pub dump: String,
     /// Change the value to write the frame map (`crate::vrmap`).
     pub map: String,
+    /// Change the value to run one frame's world again (`crate::vrreplay`).
+    pub replay: String,
     pub view_depth: bool,
     pub srgb: bool,
     pub colour: bool,
@@ -136,6 +140,7 @@ impl Default for Settings {
             recenter: String::new(),
             dump: String::new(),
             map: String::new(),
+            replay: String::new(),
             view_depth: false,
             srgb: true,
             colour: true,
@@ -213,6 +218,7 @@ pub fn parse(text: &str) -> Settings {
             "recenter" | "recentre" => s.recenter = value.clone(),
             "dump" => s.dump = value.clone(),
             "map" => s.map = value.clone(),
+            "replay" => s.replay = value.clone(),
             "view" => s.view_depth = v == "depth",
             "srgb" => s.srgb = switch(v).unwrap_or(s.srgb),
             "colour" | "color" => s.colour = switch(v).unwrap_or(s.colour),
@@ -587,6 +593,7 @@ pub fn xscale_for(fov: f32, aspect: f32) -> Option<f32> {
 /// follows `title_list`'s submission.
 pub(crate) fn dispatched(list: &crate::host::HostList, title_list: crate::object::This, d: &crate::dlssfg::Dispatched) {
     crate::vrmap::upscaler(list);
+    crate::vrreplay::upscaler(list);
     if !stereo_wanted() {
         return;
     }
@@ -807,6 +814,7 @@ pub(crate) fn record_copy(device: &ID3D12Device, list: &ID3D12GraphicsCommandLis
 /// at `value`: the copy recorded last is the newest picture.
 pub(crate) fn presented(value: u64, frame: u64) {
     crate::vrmap::presented();
+    crate::vrreplay::presented();
     let mut guard = SLOTS.lock().unwrap_or_else(|e| e.into_inner());
     let Some(Com(slots)) = guard.as_mut() else { return };
     let Some((i, look, has_bare, depth)) = slots.pending.take() else { return };
@@ -1333,6 +1341,7 @@ fn run() {
     let mut last_error = String::new();
     let mut maps = 0u32;
     let mut maps_seen = 0u32;
+    let mut replays = 0u32;
     loop {
         if read_at.elapsed() >= Duration::from_millis(500) {
             let next = read_settings();
@@ -1344,6 +1353,10 @@ fn run() {
             if next.map != settings.map && maps_seen > 0 {
                 maps += 1;
                 crate::vrmap::arm(maps);
+            }
+            if next.replay != settings.replay && maps_seen > 0 {
+                replays += 1;
+                crate::vrreplay::arm(replays);
             }
             maps_seen += 1;
             settings = next;

@@ -69,6 +69,7 @@ pub mod capture;
 pub mod camfind;
 pub mod vr;
 mod vrmap;
+mod vrreplay;
 pub mod console;
 pub mod copyback;
 #[cfg(feature = "diagnostics")]

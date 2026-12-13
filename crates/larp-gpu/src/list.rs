@@ -373,6 +373,11 @@ fn spare_list(compute: bool) -> Option<crate::host::HostList> {
 /// (their allocators with them) and kept for [`fresh_list`] and
 /// [`spare_list`].
 pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
+    // Leonida VR: held back while a frame is kept for a replay (`crate::vrreplay`).
+    let lists = match crate::vrreplay::defer(lists, ran) {
+        Ok(()) => return,
+        Err(lists) => lists,
+    };
     for (i, Detached { host, _uploads, _state }) in lists.into_iter().enumerate() {
         // The descriptor slots and the upload memory its commands named
         // (the state cleared as dropping it did, and kept for another).
