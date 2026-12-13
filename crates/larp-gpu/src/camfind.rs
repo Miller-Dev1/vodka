@@ -347,6 +347,8 @@ pub fn parse_eye(text: &str) -> (f32, u8) {
     let metres = words.next().and_then(|w| w.parse::<f32>().ok()).filter(|v| v.is_finite()).unwrap_or(0.0).clamp(-0.5, 0.5);
     let mode = match words.next().map(|w| w.to_ascii_lowercase()) {
         Some(w) if w.starts_with('p') => b'p',
+        Some(w) if w.starts_with('b') => b'b',
+        Some(w) if w.starts_with('r') => b'r',
         _ => b'm',
     };
     (metres, mode)
@@ -418,7 +420,21 @@ pub fn is_view_block(bytes: &[u8]) -> bool {
 /// the position about its tile).
 pub fn shift_block(bytes: &mut [u8], metres: f32, mode: u8) {
     let d = metres;
-    if mode == b'p' {
+    // Leonida VR (13 December): `b'r'` moves only the second view's
+    // translation row (+0x110) and its view-projection (+0x1D0), the set
+    // with the residual; `b'b'` does that and the position vectors (`p`).
+    // In `p` the world moved but car wheels did not: they look drawn
+    // through the second set.
+    if mode == b'r' || mode == b'b' {
+        put(bytes, 0x110, f(bytes, 0x110) - d);
+        for j in 0..4 {
+            put(bytes, 0x1D0 + 4 * j, f(bytes, 0x1D0 + 4 * j) - d * f(bytes, 0x120 + 4 * j));
+        }
+        if mode == b'r' {
+            return;
+        }
+    }
+    if mode == b'p' || mode == b'b' {
         for j in 0..3 {
             let r = f(bytes, 0x80 + 4 * j);
             put(bytes, 0xC0 + 4 * j, f(bytes, 0xC0 + 4 * j) - d * r);
