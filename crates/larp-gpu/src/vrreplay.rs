@@ -24,6 +24,8 @@
 //! draws over it). What can go wrong is what the test is for: state the
 //! frame's own GPU work changed (counters, history) is seen again by the
 //! replay; a device removal here means the lists cannot simply be run again.
+//! Lists of ours that went to the queues in between (the present's copies,
+//! uploads) are not replayed, only counted in the line.
 //! Only submissions to one queue are replayed; a frame that used another
 //! queue before its upscaler is not replayed (said in the log).
 
@@ -65,9 +67,18 @@ fn state() -> &'static Mutex<Com<State>> {
 /// Recyclings held back while a replay is pending.
 static DEFERRED: Mutex<Vec<Com<(Vec<crate::list::Detached>, Vec<usize>)>>> = Mutex::new(Vec::new());
 
-/// The upscaler's lists of late frames (their `ID3D12CommandList` pointers).
-static UPSCALER: Mutex<[usize; 8]> = Mutex::new([0; 8]);
-static UPSCALER_AT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// Host lists the upscaler was recorded on and that have not been sent yet
+/// (their `ID3D12CommandList` pointers). A key leaves when its submission is
+/// seen or its list is recycled, so a reused list is never taken for the
+/// upscaler's (the first test of 13 December matched stale pointers).
+static UPSCALER: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+/// Lists that went to the queues while collecting, other than the title's
+/// sends: (graphics queue, all queues). Only the title's are replayed, so a
+/// frame with work of ours in between on the graphics queue is not replayed.
+static OTHER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static EXECUTED_ALL: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static EXECUTED_GRAPHICS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static GRAPHICS_QUEUE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 fn key(list: &windows::Win32::Graphics::Direct3D12::ID3D12GraphicsCommandList) -> usize {
     list.cast::<ID3D12CommandList>().map(|l| l.as_raw() as usize).unwrap_or(list.as_raw() as usize)
@@ -91,21 +102,57 @@ pub(crate) fn arm(number: u32) {
 /// The upscaler's dispatch was recorded on `list` (`crate::vr::dispatched`).
 pub(crate) fn upscaler(list: &crate::host::HostList) {
     let k = key(&list.list);
-    let i = UPSCALER_AT.fetch_add(1, Ordering::Relaxed) % 8;
-    UPSCALER.lock().unwrap_or_else(|e| e.into_inner())[i] = k;
+    let mut known = UPSCALER.lock().unwrap_or_else(|e| e.into_inner());
+    if !known.contains(&k) {
+        known.push(k);
+    }
+    // Never more than a few frames' worth; the oldest are stale.
+    let n = known.len();
+    if n > 16 {
+        known.drain(..n - 16);
+    }
 }
 
+/// Whether `lists` holds the upscaler's list; its key is used up.
 fn is_upscaler(lists: &[Option<ID3D12CommandList>]) -> bool {
-    let known = *UPSCALER.lock().unwrap_or_else(|e| e.into_inner());
-    lists.iter().flatten().any(|l| {
+    let mut known = UPSCALER.lock().unwrap_or_else(|e| e.into_inner());
+    let mut hit = false;
+    for l in lists.iter().flatten() {
         let k = l.as_raw() as usize;
-        k != 0 && known.contains(&k)
-    })
+        if let Some(i) = known.iter().position(|&x| x == k) {
+            known.swap_remove(i);
+            hit = true;
+        }
+    }
+    hit
+}
+
+/// Any submission to a host queue (`crate::residency::execute`), the
+/// replay's own and the title's sends included (those are taken off in
+/// [`sent`]).
+pub(crate) fn executed(queue: usize, lists: usize) {
+    if PHASE.load(Ordering::Relaxed) != 2 {
+        return;
+    }
+    EXECUTED_ALL.fetch_add(lists, Ordering::Relaxed);
+    if queue == GRAPHICS_QUEUE.load(Ordering::Relaxed) {
+        EXECUTED_GRAPHICS.fetch_add(lists, Ordering::Relaxed);
+    }
 }
 
 /// `crate::list::recycle`: while a replay is pending the recycling is held
 /// back (true: taken); it runs once the replay is over.
 pub(crate) fn defer(lists: Vec<crate::list::Detached>, ran: &[usize]) -> Result<(), Vec<crate::list::Detached>> {
+    // A recycled list is no longer the upscaler's, whatever it held.
+    {
+        let mut known = UPSCALER.lock().unwrap_or_else(|e| e.into_inner());
+        if !known.is_empty() {
+            for l in &lists {
+                let k = l.host_key();
+                known.retain(|&x| x != k);
+            }
+        }
+    }
     if !HOLDING.load(Ordering::Acquire) {
         return Err(lists);
     }
@@ -169,6 +216,12 @@ pub(crate) fn sent(device: &ID3D12Device, queues: &[ID3D12CommandQueue], queue: 
                 s.0.began = Some(Instant::now());
             }
             PRESENTS.store(0, Ordering::Release);
+            OTHER.store(0, Ordering::Relaxed);
+            EXECUTED_ALL.store(0, Ordering::Relaxed);
+            EXECUTED_GRAPHICS.store(0, Ordering::Relaxed);
+            if let Some(q) = queues.get(queue) {
+                GRAPHICS_QUEUE.store(q.as_raw() as usize, Ordering::Relaxed);
+            }
             HOLDING.store(true, Ordering::Release);
             PHASE.store(2, Ordering::Release);
         }
@@ -191,13 +244,28 @@ pub(crate) fn sent(device: &ID3D12Device, queues: &[ID3D12CommandQueue], queue: 
     let since_ms = st.began.map(|t| t.elapsed().as_secs_f64() * 1000.0).unwrap_or(0.0);
     let other_queue = sends.iter().any(|(q, _)| *q != queue);
     let all: Vec<Option<ID3D12CommandList>> = sends.iter().flat_map(|(_, l)| l.iter().cloned()).collect();
-    if other_queue || all.is_empty() || queue >= queues.len() {
+    // Work of ours that went to the queues in between (uploads, copies,
+    // preludes): the title's sends and this upscaler submission taken off.
+    let title_lists = all.len() + lists.len();
+    let graphics_other = EXECUTED_GRAPHICS.load(Ordering::Relaxed).saturating_sub(title_lists);
+    let all_other = EXECUTED_ALL.load(Ordering::Relaxed).saturating_sub(title_lists);
+    let presents = PRESENTS.load(Ordering::Relaxed);
+    let why = if other_queue {
+        Some("the frame used another queue before its upscaler")
+    } else if all.is_empty() {
+        Some("nothing between the two upscalers")
+    } else if presents != 1 {
+        Some("not exactly one present between the two upscalers, so not one whole frame")
+    } else {
+        None
+    };
+    if let Some(why) = why.filter(|_| queue < queues.len()).or(if queue >= queues.len() { Some("no such queue") } else { None }) {
         drop(s);
         release();
         tracing::warn!(
-            "VR REPLAY {number}: not replayed ({}); {} submissions before the upscaler",
-            if other_queue { "the frame used another queue before its upscaler" } else { "nothing before the upscaler" },
-            sends.len()
+            "VR REPLAY {number}: skipped, nothing drawn again ({why}); {} submissions ({} lists), {presents} presents, {graphics_other} other graphics lists, {all_other} other lists in all (copy queue included)",
+            sends.len(),
+            all.len()
         );
         return;
     }
@@ -280,7 +348,7 @@ pub(crate) fn sent(device: &ID3D12Device, queues: &[ID3D12CommandQueue], queue: 
         );
     } else if done {
         tracing::warn!(
-            "VR REPLAY {number}: OK, the frame's world ran a second time: {} submissions ({} lists) between two upscalers; the replay itself about {:.2} ms on the card (after {:.2} ms behind the frame's own work; {:.2} ms in all), collected over {:.1} ms; device fine",
+            "VR REPLAY {number}: OK, the frame's world ran a second time: {} submissions ({} lists) between two upscalers, {graphics_other} lists of ours on the graphics queue and {all_other} on all queues in between; the replay itself about {:.2} ms on the card (after {:.2} ms behind the frame's own work; {:.2} ms in all), collected over {:.1} ms; device fine",
             sends.len(),
             all.len(),
             own_ms.unwrap_or(ms),

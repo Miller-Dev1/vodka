@@ -270,6 +270,12 @@ pub(crate) struct Detached {
 }
 
 impl Detached {
+    /// Leonida VR: the host list's identity, as its submissions name it.
+    pub(crate) fn host_key(&self) -> usize {
+        windows::core::Interface::cast::<windows::Win32::Graphics::Direct3D12::ID3D12CommandList>(&self.host.list)
+            .map(|l| windows::core::Interface::as_raw(&l) as usize)
+            .unwrap_or(0)
+    }
     pub(crate) fn host(&self) -> &crate::host::HostList {
         &self.host
     }
