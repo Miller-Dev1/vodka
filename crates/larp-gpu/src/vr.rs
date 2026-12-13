@@ -646,12 +646,16 @@ pub(crate) fn dispatched(list: &crate::host::HostList, title_list: crate::object
         far: a.max(b),
         inverted: d.depth_inverted,
     };
+    // Keyed by the list the submission will name: with VODKA's deferred
+    // lists (`crate::list::thin`) that is a list of ours, not the title's
+    // (as `crate::dlssfg` keys its own inputs).
+    let key = crate::list::submitted_as(title_list) as usize;
     let mut pending = DEPTH_PENDING.lock().unwrap_or_else(|e| e.into_inner());
-    pending.retain(|(k, _)| *k != title_list as usize);
+    pending.retain(|(k, _)| *k != key);
     if pending.len() >= 8 {
         pending.remove(0);
     }
-    pending.push((title_list as usize, Com(frame)));
+    pending.push((key, Com(frame)));
     DEPTH_COPIED.fetch_add(1, Ordering::Relaxed);
 }
 
