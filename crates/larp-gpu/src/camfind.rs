@@ -382,9 +382,15 @@ pub(crate) fn set_alternate(text: &str) {
 
 /// The eye of the frame a block belongs to, assigning one to a new frame.
 fn alt_eye(bytes: &[u8]) -> u8 {
-    let sig = bytes[..0x30].iter().chain(&bytes[0x60..0x68]).fold(0xcbf2_9ce4_8422_2325u64, |h, &x| (h ^ u64::from(x)).wrapping_mul(0x100_0000_01b3));
+    // Only the upscaler's jitter: the same in every main-camera block of a
+    // frame, new each frame. The rotation is not used: the head-look turn
+    // changes it part way through a frame (13 December log: about two
+    // signatures per frame, so one frame's blocks were split between the
+    // eyes). The jitter sequence repeats after some frames, so only the
+    // newest few frames are looked at.
+    let sig = bytes[0x60..0x68].iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &x| (h ^ u64::from(x)).wrapping_mul(0x100_0000_01b3));
     let mut frames = ALT_FRAMES.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(&(_, _, eye)) = frames.iter().rev().find(|(s, _, _)| *s == sig) {
+    if let Some(&(_, _, eye)) = frames.iter().rev().take(3).find(|(s, _, _)| *s == sig) {
         return eye;
     }
     let eye = frames.last().map_or(0, |&(_, _, e)| 1 - e);
@@ -405,6 +411,7 @@ pub(crate) fn eye_for_jitter(jitter: [f32; 2], render: [u32; 2]) -> Option<u8> {
     frames
         .iter()
         .rev()
+        .take(6)
         .find(|(_, j, _)| (j[0].abs() * w[0] - want[0]).abs() < 0.03 && (j[1].abs() * w[1] - want[1]).abs() < 0.03)
         .map(|&(_, _, e)| e)
 }
