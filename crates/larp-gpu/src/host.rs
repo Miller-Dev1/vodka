@@ -7470,6 +7470,11 @@ impl Host {
         })
     }
 
+    /// Leonida VR: the graphics queue's fence (`crate::vr`).
+    pub(crate) fn vr_graphics_fence(&self) -> ID3D12Fence {
+        self.fences[crate::queues::GRAPHICS].clone()
+    }
+
     /// A new list, open for recording on one of this thread's allocators.
     #[track_caller]
     pub(crate) fn new_list(&self) -> windows::core::Result<HostList> {
@@ -15523,6 +15528,14 @@ impl Host {
         let dlssfg_presented = !xefg && crate::dlssfg::present(self, &p.swap_chain, shown, &laid, size, size, format, read_now);
         note_hitch_us(HITCH_DLSSFG, dlssfg_t0.elapsed().as_micros() as u64);
         if dlssfg_presented {
+            // Leonida VR: frame generation presents its own frames, so the
+            // headset's copy below is never made.
+            if crate::vr::configured() {
+                static TOLD: std::sync::Once = std::sync::Once::new();
+                TOLD.call_once(|| {
+                    tracing::warn!("Leonida VR: frame generation is on, so nothing reaches the headset; turn frame generation off")
+                });
+            }
             p.meter.frame(p.hwnd);
             return Some(false);
         }
@@ -15625,6 +15638,18 @@ impl Host {
                     }
                 })
                 .flatten();
+            // Leonida VR: the picture for the headset (`crate::vr`), with
+            // the interface planes on it when there are any.
+            if crate::vr::copy_wanted() {
+                if drawn {
+                    if state != D3D12_RESOURCE_STATE_COPY_SOURCE {
+                        to(&mut state, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                    }
+                    crate::vr::record_copy(&self.device, list, &back);
+                } else {
+                    crate::vr::record_copy(&self.device, list, texture);
+                }
+            }
             // The layer's panel over the frame, if one shows (expects and leaves `back` in COPY_DEST).
             // When the overlay is hidden, skip the redundant `state -> COPY_DEST` barrier and
             // transition directly `state -> PRESENT` below.
@@ -15658,6 +15683,8 @@ impl Host {
                     0
                 }
             };
+            // Leonida VR: the copy for the headset is on the queue now.
+            crate::vr::presented(self.signalled[crate::queues::GRAPHICS].load(Ordering::Acquire), frame);
             #[cfg(feature = "diagnostics")]
             crate::passrec::rows_sent(rows, flown);
             if let Some(panel) = overlay {

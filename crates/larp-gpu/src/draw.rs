@@ -4059,6 +4059,13 @@ impl State {
     /// could not be given a view.
     pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
         let _zone = larp_tracy::zone_fine!("draw: bind (pipeline, roots, tables)");
+        // Leonida VR: per-view blocks are turned or shifted (and the camera
+        // finder looks at them) before the runner copies them for the card.
+        // Here rather than in the draw and dispatch entries so the indirect
+        // paths are covered too.
+        if crate::camfind::active() || crate::camfind::eye_active() {
+            self.camfind_tables(&p.stages, compute);
+        }
         // The pass that gave a depth plane what shaders wrote to its twin
         // (`HostList::twin_out`) left the list with state of its own.
         if list.pass_state_left() {
@@ -5975,6 +5982,31 @@ impl State {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
+        }
+    }
+
+    /// Leonida VR: the constant views the stages read through their view
+    /// tables, for the per-view block tools (`crate::camfind`).
+    fn camfind_tables(&self, stages: &[crate::pipeline::host::Stage], compute: bool) {
+        for stage in stages {
+            for u in stage.translated().used.iter().filter(|u| u.root == RootType::Table && u.kind != ResourceType::Sampler) {
+                let Some(Root::Table(table)) = self.roots_ref(compute).get(usize::from(u.slot)) else {
+                    continue;
+                };
+                if let Some(View::Constant(address, size)) = crate::descriptor::view(table + u64::from(u.table_offset_dwords) * 4)
+                    && address != 0
+                    && size != 0
+                {
+                    // The eye shift first: the finder then sees what the card will read.
+                    if crate::camfind::eye_active() {
+                        crate::camfind::eye_view(address, u64::from(size));
+                    }
+                    if crate::camfind::active() {
+                        let place = format!("t{}+{}", u.slot, u.table_offset_dwords);
+                        crate::camfind::scan(address, u64::from(size), &stage.shader.hash, &place, compute);
+                    }
+                }
+            }
         }
     }
 

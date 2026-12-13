@@ -65,6 +65,9 @@ pub mod xess;
 pub mod xefg;
 mod fsrfg;
 pub mod capture;
+// Leonida VR: the headset (`vr`) and the camera finder / per-view block tools (`camfind`).
+pub mod camfind;
+pub mod vr;
 pub mod console;
 pub mod copyback;
 #[cfg(feature = "diagnostics")]

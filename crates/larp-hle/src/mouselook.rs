@@ -146,6 +146,9 @@ static AFTER: AtomicUsize = AtomicUsize::new(0);
 static SENS_BITS: AtomicU32 = AtomicU32::new(0);
 static INVERT_Y: AtomicBool = AtomicBool::new(false);
 static CAPTURED: AtomicBool = AtomicBool::new(false);
+/// The look hook is in for the mouse (it can be in for the headset's head
+/// look alone: Leonida VR, `larp_gpu::vr`).
+static MOUSE: AtomicBool = AtomicBool::new(false);
 static RIGHT_STICK_OVERRIDE: AtomicBool = AtomicBool::new(false);
 static STICK_ROUTED: AtomicBool = AtomicBool::new(false);
 /// Only a tick in which every camera block disabled look routes the mouse
@@ -186,24 +189,61 @@ fn ptr_ok(at: u64) -> bool {
 
 /// The look hook is in: the mouse aims 1:1.
 pub fn installed() -> bool {
-    BASE.load(Ordering::Acquire) != 0
+    BASE.load(Ordering::Acquire) != 0 && MOUSE.load(Ordering::Acquire)
 }
 
 /// Installs the look hook if mouse and keyboard is on (`bindings.ini`), its
 /// `NativeAim` not off and the image (`blake3_hex`) is [`BUILD`]. Call
 /// before the title runs.
 pub fn install_for(blake3_hex: &str, base: usize) {
-    let Some(aim) = crate::modules::gameinput::aim_settings() else { return };
-    if !aim.native {
+    let aim = crate::modules::gameinput::aim_settings();
+    let mouse = aim.as_ref().is_some_and(|a| a.native);
+    if aim.is_some() && !mouse {
         tracing::info!("mouse aiming: through the right stick (NativeAim = 0)");
+    }
+    // Leonida VR: the headset's head look goes through the same hook.
+    let head = larp_gpu::vr::configured();
+    if !mouse && !head {
         return;
     }
     if blake3_hex != BUILD {
         tracing::info!("mouse aiming: through the right stick (no look hook for this build)");
+        if head {
+            tracing::warn!("Leonida VR: no look hook for this build, so head look cannot turn the game camera");
+        }
         return;
     }
-    // SAFETY: the image of [`BUILD`] at `base`, before the title runs.
-    unsafe { install(base, aim.sensitivity, aim.invert_y, aim.menus) };
+    match aim {
+        // SAFETY: the image of [`BUILD`] at `base`, before the title runs.
+        Some(aim) if mouse => unsafe { install(base, aim.sensitivity, aim.invert_y, aim.menus) },
+        // SAFETY: as above.
+        _ => unsafe { install_head_only(base) },
+    }
+}
+
+/// Leonida VR: the look hook for the headset's head look alone; the mouse
+/// keeps its right-stick path ([`installed`] stays false).
+///
+/// # Safety
+/// `base` is the mapped title image of [`BUILD`], and no title thread runs.
+unsafe fn install_head_only(base: usize) {
+    let stub = match callhook::after_stub(look_returned) {
+        Ok(stub) => stub,
+        Err(e) => {
+            tracing::warn!("Leonida VR: head look not in, its return stub was not made: {e}");
+            return;
+        }
+    };
+    AFTER.store(stub, Ordering::Relaxed);
+    BASE.store(base, Ordering::Release);
+    // SAFETY: the caller's promise; `hook_entry` compares the prologue first.
+    match unsafe { callhook::hook_entry(base + LOOK_PULL, &LOOK_PULL_PROLOGUE, look_entered) } {
+        Ok(()) => tracing::info!(at = format_args!("{:#x}", PREFERRED + LOOK_PULL), "Leonida VR: head look through the title's look (mouse aiming off)"),
+        Err(e) => {
+            BASE.store(0, Ordering::Release);
+            tracing::warn!("Leonida VR: head look not in, the look's entry is not the code expected: {e}");
+        }
+    }
 }
 
 /// Installs the look hook: `base` the title's image, of [`BUILD`];
@@ -225,6 +265,7 @@ pub unsafe fn install(base: usize, sensitivity: Option<f32>, invert_y: bool, men
     };
     AFTER.store(stub, Ordering::Relaxed);
     BASE.store(base, Ordering::Release);
+    MOUSE.store(true, Ordering::Release);
     // SAFETY: the caller's promise; `hook_entry` compares the prologue first.
     match unsafe { callhook::hook_entry(base + LOOK_PULL, &LOOK_PULL_PROLOGUE, look_entered) } {
         Ok(()) => {
@@ -242,6 +283,7 @@ pub unsafe fn install(base: usize, sensitivity: Option<f32>, invert_y: bool, men
         }
         Err(e) => {
             BASE.store(0, Ordering::Release);
+            MOUSE.store(false, Ordering::Release);
             tracing::warn!("mouse aiming: not in, the look's entry is not the code expected: {e}");
         }
     }
@@ -296,10 +338,35 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
     if changed {
         tracing::info!(locked, "mouse aiming: LookInputBlock camera-look lock state changed");
     }
+    // Leonida VR: the headset's turn since this camera was last given it,
+    // added as the mouse's is so the game turns its own camera (sky,
+    // culling and history all follow). Taken even while the title locks
+    // the look, so a cutscene's head turns are dropped, not saved up.
+    if let Some((dh, dp)) = larp_gpu::vr::take_game_turn(block as usize)
+        && !block_locked
+        && (dh != 0.0 || dp != 0.0)
+    {
+        let _ = std::panic::catch_unwind(|| {
+            // SAFETY: `block` is the live `LookInputBlock` the look just filled.
+            unsafe {
+                let heading = (block as *mut u8).cast::<f32>();
+                let pitch = (block as *mut u8).add(0x04).cast::<f32>();
+                let (h, p) = (heading.read_unaligned(), pitch.read_unaligned());
+                heading.write_unaligned(if h.is_finite() { h + dh } else { dh });
+                pitch.write_unaligned(if p.is_finite() { p + dp } else { dp });
+                (block as *mut u8).add(0x8c).cast::<f32>().write_unaligned(1.0);
+                (block as *mut u8).add(0x90).cast::<u32>().write_unaligned(now_ms);
+                (block as *mut u8).add(0x94).write(1);
+            }
+        });
+    }
     if block_locked {
-        if locked {
+        if locked && MOUSE.load(Ordering::Relaxed) {
             discard_raw();
         }
+        return;
+    }
+    if !MOUSE.load(Ordering::Relaxed) {
         return;
     }
 

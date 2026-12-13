@@ -31,6 +31,10 @@ fn main() {
     {
         cc::Build::new().file("d3d12ma/seh_guard.c").compile("larp_seh_guard");
     }
+    // Leonida VR: the OpenXR bridge (`xr/`, `src/vr.rs`); it loads
+    // `openxr_loader.dll` at run time, so nothing is linked for it.
+    println!("cargo:rerun-if-changed=xr");
+    cc::Build::new().include("xr").file("xr/xrbridge.c").warnings(false).compile("larp_xrbridge");
     // MinGW needs libuuid.a for D3D12MA's IID_IUnknown (PR #356).
     if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("gnu") {
         println!("cargo:rustc-link-lib=uuid");

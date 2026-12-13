@@ -650,6 +650,8 @@ fn input_copies(depth: &ID3D12Resource, vectors: &ID3D12Resource) -> Option<Arc<
 /// `title_list`: the frame's depth and motion vectors are copied where the
 /// dispatch stands, and its camera is read.
 pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
+    // Leonida VR: the depth for the headset's two eyes (`crate::vr`).
+    crate::vr::dispatched(list, title_list, d);
     if generated_each() == 0 && !crate::xefg::presents() && !crate::framewarp::wants_inputs() {
         return;
     }
@@ -725,6 +727,8 @@ fn pending_input(title_list: This, inputs: Option<Inputs>) {
 /// on the card's queue now, or held by their queue and run by the next
 /// present at the latest (`crate::queue::release_held`).
 pub(crate) fn submitted(lists: &[This]) {
+    // Leonida VR: which of the headset's depth copies are on the card now.
+    crate::vr::submitted(lists);
     if !PENDING_ANY.load(Relaxed) {
         return;
     }
