@@ -627,7 +627,7 @@ pub(crate) fn dispatched(list: &crate::host::HostList, title_list: crate::object
                 let n = EYE_HITS[usize::from(eye)].fetch_add(1, Ordering::Relaxed) + 1;
                 if n == 1 || n % 600 == 0 {
                     tracing::warn!(
-                        "VR EXPERIMENT: alternating eyes: upscaler frames matched left {} right {}, missed {}, camera frames {}, unjittered camera blocks left alone {}",
+                        "VR EXPERIMENT: alternating eyes: upscaler frames matched left {} right {}, missed {}, camera frames {}, unjittered camera blocks {}",
                         EYE_HITS[0].load(Ordering::Relaxed),
                         EYE_HITS[1].load(Ordering::Relaxed),
                         EYE_MISSES.load(Ordering::Relaxed),

@@ -36,6 +36,7 @@ eye = 0
 # the next from the other, and each half of the headset shows its own eye.
 # Value: half the eye distance in metres (0.032 is a normal adult), then
 # optionally a motion factor (1 by default; try 0 or -1 if the picture
-# smears or shimmers). 0 turns it off. Needs stereo = 1 and colour = on,
+# smears or shimmers), then optionally 0 to leave the game's unjittered
+# camera copies (phone, some overlays) at the centre. 0 turns it off. Needs stereo = 1 and colour = on,
 # and keep eye = 0. Known issue: car wheels and a few textures sit wrong.
 alternate = 0

@@ -363,6 +363,7 @@ static ALT_MV_BITS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32:
 static ALT_FRAMES: Mutex<Vec<(u64, [f32; 2], u8)>> = Mutex::new(Vec::new());
 static ALT_FRAMES_SEEN: AtomicU64 = AtomicU64::new(0);
 static ALT_UNJITTERED: AtomicU64 = AtomicU64::new(0);
+static ALT_SHIFT_UNJITTERED: AtomicBool = AtomicBool::new(true);
 
 /// How many camera blocks without jitter were left alone.
 pub(crate) fn alternate_unjittered() -> u64 {
@@ -374,16 +375,22 @@ pub(crate) fn alternate_on() -> bool {
     ALT_ON.load(Ordering::Relaxed)
 }
 
-/// `"<metres> [mv]"`: half the eye distance (0 off, clamped to 0.1 m) and
-/// the motion correction's factor (default 1).
+/// `"<metres> [mv] [unjittered]"`: half the eye distance (0 off, clamped to
+/// 0.1 m), the motion correction's factor (default 1), and 0 to leave the
+/// unjittered camera copies at the centre (default: moved with the frame).
 pub(crate) fn set_alternate(text: &str) {
     let mut words = text.split_whitespace();
     let metres = words.next().and_then(|w| w.parse::<f32>().ok()).filter(|v| v.is_finite()).unwrap_or(0.0).clamp(0.0, 0.1);
     let mv = words.next().and_then(|w| w.parse::<f32>().ok()).filter(|v| v.is_finite()).unwrap_or(1.0).clamp(-2.0, 2.0);
     ALT_BITS.store(metres.to_bits(), Ordering::Relaxed);
     ALT_MV_BITS.store(mv.to_bits(), Ordering::Relaxed);
+    let unjittered = words.next().is_none_or(|w| w != "0");
+    ALT_SHIFT_UNJITTERED.store(unjittered, Ordering::Relaxed);
     ALT_ON.store(metres > 0.0, Ordering::Relaxed);
-    tracing::warn!("VR EXPERIMENT: alternating eyes now {metres} m to each side, motion correction x{mv} (0 is off)");
+    tracing::warn!(
+        "VR EXPERIMENT: alternating eyes now {metres} m to each side, motion correction x{mv} (0 is off), unjittered camera copies {}",
+        if unjittered { "moved with the frame's eye" } else { "left at the centre" }
+    );
 }
 
 /// The eye of the frame a block belongs to, assigning one to a new frame.
@@ -712,11 +719,22 @@ pub(crate) fn eye_view(address: u64, size: u64) {
         // frame's camera (13 December log: such blocks counted as frames of
         // their own and flipped the eye mid-frame, so the left eye got about
         // half again as many frames as the right). Left alone.
-        if f(&bytes, 0x60) == 0.0 && f(&bytes, 0x64) == 0.0 {
+        // They are still drawn into the frame, though (13 December: the
+        // phone glitched with them left at the centre while the world moved
+        // to one eye), so by default they take the eye of the frame being
+        // drawn, without counting as a frame of their own.
+        let eye = if f(&bytes, 0x60) == 0.0 && f(&bytes, 0x64) == 0.0 {
             ALT_UNJITTERED.fetch_add(1, Ordering::Relaxed);
-            return;
-        }
-        let eye = alt_eye(&bytes);
+            if !ALT_SHIFT_UNJITTERED.load(Ordering::Relaxed) {
+                return;
+            }
+            match ALT_FRAMES.lock().unwrap_or_else(|e| e.into_inner()).last() {
+                Some(&(_, _, e)) => e,
+                None => return,
+            }
+        } else {
+            alt_eye(&bytes)
+        };
         if !writable(address, bytes.len()) {
             return;
         }
