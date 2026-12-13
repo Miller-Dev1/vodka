@@ -627,11 +627,12 @@ pub(crate) fn dispatched(list: &crate::host::HostList, title_list: crate::object
                 let n = EYE_HITS[usize::from(eye)].fetch_add(1, Ordering::Relaxed) + 1;
                 if n == 1 || n % 600 == 0 {
                     tracing::warn!(
-                        "VR EXPERIMENT: alternating eyes: upscaler frames matched left {} right {}, missed {}, camera frames {}",
+                        "VR EXPERIMENT: alternating eyes: upscaler frames matched left {} right {}, missed {}, camera frames {}, unjittered camera blocks left alone {}",
                         EYE_HITS[0].load(Ordering::Relaxed),
                         EYE_HITS[1].load(Ordering::Relaxed),
                         EYE_MISSES.load(Ordering::Relaxed),
-                        crate::camfind::alternate_frames()
+                        crate::camfind::alternate_frames(),
+                        crate::camfind::alternate_unjittered()
                     );
                 }
                 let mut pending = EYE_PENDING.lock().unwrap_or_else(|e| e.into_inner());

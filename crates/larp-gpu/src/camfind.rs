@@ -362,6 +362,12 @@ static ALT_MV_BITS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32:
 /// Recent frames: camera signature, the projection's jitter terms, eye (0 left, 1 right).
 static ALT_FRAMES: Mutex<Vec<(u64, [f32; 2], u8)>> = Mutex::new(Vec::new());
 static ALT_FRAMES_SEEN: AtomicU64 = AtomicU64::new(0);
+static ALT_UNJITTERED: AtomicU64 = AtomicU64::new(0);
+
+/// How many camera blocks without jitter were left alone.
+pub(crate) fn alternate_unjittered() -> u64 {
+    ALT_UNJITTERED.load(Ordering::Relaxed)
+}
 
 /// Whether alternating eyes is on.
 pub(crate) fn alternate_on() -> bool {
@@ -702,6 +708,14 @@ pub(crate) fn eye_view(address: u64, size: u64) {
         return;
     }
     if ALT_ON.load(Ordering::Relaxed) {
+        // A main-camera-shaped block without the upscaler's jitter is not the
+        // frame's camera (13 December log: such blocks counted as frames of
+        // their own and flipped the eye mid-frame, so the left eye got about
+        // half again as many frames as the right). Left alone.
+        if f(&bytes, 0x60) == 0.0 && f(&bytes, 0x64) == 0.0 {
+            ALT_UNJITTERED.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
         let eye = alt_eye(&bytes);
         if !writable(address, bytes.len()) {
             return;
