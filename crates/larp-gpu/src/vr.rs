@@ -120,6 +120,8 @@ pub struct Settings {
     pub alternate: String,
     /// Alternating eyes: an upscaler history per eye (`crate::camfind::set_eye_history`).
     pub eyehistory: String,
+    /// Alternating eyes: show the eyes as complete pairs only.
+    pub pair: bool,
     pub view_depth: bool,
     pub srgb: bool,
     pub colour: bool,
@@ -158,6 +160,7 @@ impl Default for Settings {
             camdump: String::new(),
             alternate: String::new(),
             eyehistory: String::new(),
+            pair: false,
             view_depth: false,
             srgb: true,
             colour: true,
@@ -240,6 +243,7 @@ pub fn parse(text: &str) -> Settings {
             "camdump" => s.camdump = value.clone(),
             "alternate" => s.alternate = value.clone(),
             "eyehistory" => s.eyehistory = value.clone(),
+            "pair" => s.pair = switch(v).unwrap_or(s.pair),
             "view" => s.view_depth = v == "depth",
             "srgb" => s.srgb = switch(v).unwrap_or(s.srgb),
             "colour" | "color" => s.colour = switch(v).unwrap_or(s.colour),
@@ -581,6 +585,12 @@ static EYE_MISSES: AtomicU64 = AtomicU64::new(0);
 static EYE_HITS: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
 /// The newest picture of each eye.
 static LATEST_EYES: Mutex<[Option<Com<Latest>>; 2]> = Mutex::new([None, None]);
+/// `pair` in vr.txt: show the eyes only as complete pairs (a left picture
+/// and the right one after it, swapped in together), so the two eyes never
+/// show moments one game frame apart (moving things then wobble between
+/// the eyes). Costs one game frame of delay for the left eye.
+static PAIR_ON: AtomicBool = AtomicBool::new(false);
+static PAIRED_EYES: Mutex<[Option<Com<Latest>>; 2]> = Mutex::new([None, None]);
 /// The head looks of the two eye pictures last drawn into the headset image
 /// (alternating eyes): each eye's quad is placed where its own picture was
 /// drawn looking, and the runtime turns it with the head from there.
@@ -805,7 +815,7 @@ pub(crate) fn record_copy(device: &ID3D12Device, list: &ID3D12GraphicsCommandLis
     let mut guard = SLOTS.lock().unwrap_or_else(|e| e.into_inner());
     if guard.as_ref().is_none_or(|s| s.0.size != size || s.0.format != desc.Format) {
         let mut textures = Vec::new();
-        for _ in 0..8 {
+        for _ in 0..12 {
             let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
             let made = D3D12_RESOURCE_DESC {
                 Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
@@ -833,7 +843,7 @@ pub(crate) fn record_copy(device: &ID3D12Device, list: &ID3D12GraphicsCommandLis
                 }
             }
         }
-        let bare = textures.split_off(4);
+        let bare = textures.split_off(6);
         let old = guard.take().map(|s| {
             let mut s = s.0;
             s.old.append(&mut s.textures);
@@ -911,7 +921,15 @@ pub(crate) fn presented(value: u64, frame: u64) {
         frame,
     };
     if eye != 0 {
-        LATEST_EYES.lock().unwrap_or_else(|e| e.into_inner())[usize::from(eye - 1)] = Some(Com(latest.clone()));
+        let mut eyes = LATEST_EYES.lock().unwrap_or_else(|e| e.into_inner());
+        eyes[usize::from(eye - 1)] = Some(Com(latest.clone()));
+        // A right picture completes the pair begun by the left one before it.
+        if eye == 2
+            && let Some(Com(l)) = &eyes[0]
+            && l.frame < latest.frame
+        {
+            *PAIRED_EYES.lock().unwrap_or_else(|e| e.into_inner()) = [Some(Com(l.clone())), Some(Com(latest.clone()))];
+        }
     }
     *LATEST.lock().unwrap_or_else(|e| e.into_inner()) = Some(Com(latest));
     COPIED.fetch_add(1, Ordering::Relaxed);
@@ -1451,6 +1469,10 @@ fn run() {
             }
             if next.alternate != settings.alternate && !next.alternate.is_empty() {
                 crate::camfind::set_alternate(&next.alternate);
+            }
+            if next.pair != settings.pair || PAIR_ON.load(Ordering::Relaxed) != next.pair {
+                PAIR_ON.store(next.pair, Ordering::Relaxed);
+                tracing::warn!("VR EXPERIMENT: alternating eyes shown {}", if next.pair { "as complete pairs" } else { "each as it comes" });
             }
             if next.eyehistory != settings.eyehistory && !next.eyehistory.is_empty() {
                 crate::camfind::set_eye_history(&next.eyehistory);
@@ -2299,7 +2321,8 @@ fn copy_to_chain(s: &mut Session, latest: &Latest, settings: &Settings, quad_wid
                 };
                 // Leonida VR alternating eyes: each half from its eye's newest picture.
                 let alt = if stereo && crate::camfind::alternate_on() {
-                    let eyes = LATEST_EYES.lock().unwrap_or_else(|e| e.into_inner());
+                    let eyes = if PAIR_ON.load(Ordering::Relaxed) { &PAIRED_EYES } else { &LATEST_EYES };
+                    let eyes = eyes.lock().unwrap_or_else(|e| e.into_inner());
                     match (&eyes[0], &eyes[1]) {
                         (Some(l), Some(r)) => Some((l.0.clone(), r.0.clone())),
                         _ => None,

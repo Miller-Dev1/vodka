@@ -46,3 +46,8 @@ alternate = 0
 # multiplies the motion vectors, as each eye's last frame is two game frames
 # back: try 2, then 1. 0 = one shared history.
 eyehistory = 0
+
+# With alternate on: 1 shows the eyes only as complete pairs (both change at
+# the same moment), so moving things don't wobble between the eyes. Adds a
+# frame of delay to the left eye. 0 = each eye shows its newest picture.
+pair = 0
