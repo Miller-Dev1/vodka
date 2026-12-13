@@ -122,6 +122,8 @@ pub struct Settings {
     pub eyehistory: String,
     /// Alternating eyes: show the eyes as complete pairs only.
     pub pair: bool,
+    /// Alternating eyes: the newest frame for both eyes, the other made by depth.
+    pub hybrid: bool,
     pub view_depth: bool,
     pub srgb: bool,
     pub colour: bool,
@@ -161,6 +163,7 @@ impl Default for Settings {
             alternate: String::new(),
             eyehistory: String::new(),
             pair: false,
+            hybrid: false,
             view_depth: false,
             srgb: true,
             colour: true,
@@ -244,6 +247,7 @@ pub fn parse(text: &str) -> Settings {
             "alternate" => s.alternate = value.clone(),
             "eyehistory" => s.eyehistory = value.clone(),
             "pair" => s.pair = switch(v).unwrap_or(s.pair),
+            "hybrid" => s.hybrid = switch(v).unwrap_or(s.hybrid),
             "view" => s.view_depth = v == "depth",
             "srgb" => s.srgb = switch(v).unwrap_or(s.srgb),
             "colour" | "color" => s.colour = switch(v).unwrap_or(s.colour),
@@ -590,10 +594,16 @@ static LATEST_EYES: Mutex<[Option<Com<Latest>>; 2]> = Mutex::new([None, None]);
 /// show moments one game frame apart (moving things then wobble between
 /// the eyes). Costs one game frame of delay for the left eye.
 static PAIR_ON: AtomicBool = AtomicBool::new(false);
+/// `hybrid` in vr.txt (with alternating eyes): every headset image from the
+/// newest game frame, one eye as it was drawn (a true view), the other made
+/// from it by depth, its gaps filled from that eye's own last true frame.
+/// Both eyes change with every game frame.
+static HYBRID_ON: AtomicBool = AtomicBool::new(false);
 static PAIRED_EYES: Mutex<[Option<Com<Latest>>; 2]> = Mutex::new([None, None]);
 /// The head looks of the two eye pictures last drawn into the headset image
 /// (alternating eyes): each eye's quad is placed where its own picture was
 /// drawn looking, and the runtime turns it with the head from there.
+static HYBRID_DRAWN: AtomicU64 = AtomicU64::new(0);
 static DRAWN_EYE_LOOKS: Mutex<Option<[Option<Look>; 2]>> = Mutex::new(None);
 static BARE_AT_PRESENT: Mutex<Option<Com<ID3D12Resource>>> = Mutex::new(None);
 static DEPTH_COPIED: AtomicU64 = AtomicU64::new(0);
@@ -1016,6 +1026,9 @@ const COLOUR_SOURCE: &str = r#"
 Texture2D<float4> picture : register(t0);
 Texture2D<float4> bare : register(t1);
 Texture2D<float> depth : register(t2);
+// Leonida VR hybrid: the other eye's last true picture, for the gaps a
+// near edge uncovers (flags 32).
+Texture2D<float4> fill : register(t3);
 SamplerState smooth : register(s0);
 SamplerState nearest : register(s1);
 cbuffer Params : register(b0) {
@@ -1029,7 +1042,7 @@ cbuffer Params : register(b0) {
     float near_z;
     float far_z;
     uint inverted;
-    uint flags;         // 1: depth, 2: the colour without the interface, 4: flat interface, 8: search, 16: show the depth read
+    uint flags;         // 1: depth, 2: the colour without the interface, 4: flat interface, 8: search, 16: show the depth read, 32: gaps from fill
     float zmin;
     float2 depth_uv;    // picture uv to depth uv
     uint steps;
@@ -1220,6 +1233,9 @@ float4 texel(Corner c) : SV_Target {
     float3 col;
     if (found) {
         col = has_bare ? bare.SampleLevel(smooth, su, 0).rgb : picture.SampleLevel(smooth, su, 0).rgb;
+    } else if ((flags & 32) != 0) {
+        // Hybrid: what this eye really saw there, a frame ago.
+        col = fill.SampleLevel(smooth, u, 0).rgb;
     } else {
         col = has_bare ? bare.SampleLevel(nearest, su, 0).rgb : picture.SampleLevel(nearest, su, 0).rgb;
     }
@@ -1241,7 +1257,7 @@ impl Colour {
         let kind = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
         let range = D3D12_DESCRIPTOR_RANGE {
             RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
-            NumDescriptors: 3,
+            NumDescriptors: 4,
             BaseShaderRegister: 0,
             RegisterSpace: 0,
             OffsetInDescriptorsFromTableStart: D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND,
@@ -1295,7 +1311,7 @@ impl Colour {
             let root: ID3D12RootSignature = device.CreateRootSignature(0, bytes)?;
             let views: ID3D12DescriptorHeap = device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
                 Type: kind,
-                NumDescriptors: 3 * 8,
+                NumDescriptors: 4 * 8,
                 Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
                 NodeMask: 0,
             })?;
@@ -1469,6 +1485,13 @@ fn run() {
             }
             if next.alternate != settings.alternate && !next.alternate.is_empty() {
                 crate::camfind::set_alternate(&next.alternate);
+            }
+            if HYBRID_ON.load(Ordering::Relaxed) != next.hybrid {
+                HYBRID_ON.store(next.hybrid, Ordering::Relaxed);
+                tracing::warn!(
+                    "VR EXPERIMENT: hybrid eyes {}",
+                    if next.hybrid { "on: both eyes from the newest frame, the other eye by depth" } else { "off" }
+                );
             }
             if next.pair != settings.pair || PAIR_ON.load(Ordering::Relaxed) != next.pair {
                 PAIR_ON.store(next.pair, Ordering::Relaxed);
@@ -2087,6 +2110,8 @@ struct PassInputs<'a> {
     picture_format: DXGI_FORMAT,
     bare: Option<&'a ID3D12Resource>,
     depth: Option<&'a DepthFrame>,
+    /// Hybrid eyes: the other eye's last true picture, for gaps.
+    fill: Option<&'a ID3D12Resource>,
 }
 
 /// What the pass does to the colour, and how it looks for depth.
@@ -2137,8 +2162,12 @@ unsafe fn record_colour(
             Some(d) => (&d.texture, depth_read_format(unsafe { d.texture.GetDesc() }.Format)),
             None => (inputs.picture, read_format(inputs.picture_format)),
         },
+        (inputs.fill.unwrap_or(inputs.picture), read_format(inputs.picture_format)),
     ];
     let mut flags = 0u32;
+    if inputs.fill.is_some() {
+        flags |= 32;
+    }
     let (mut near, mut far, mut inverted, mut depth_uv) = (0.05f32, f32::INFINITY, 1u32, [1.0f32, 1.0]);
     if let Some(d) = inputs.depth {
         flags |= 1;
@@ -2163,7 +2192,7 @@ unsafe fn record_colour(
     }
     // SAFETY: the caller's promise.
     unsafe {
-        let base = 3 * slot;
+        let base = 4 * slot;
         let cpu0 = colour.views.GetCPUDescriptorHandleForHeapStart().ptr;
         for (k, (resource, format)) in read.iter().enumerate() {
             let cpu = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu0 + (base + k) * colour.step as usize };
@@ -2318,10 +2347,11 @@ fn copy_to_chain(s: &mut Session, latest: &Latest, settings: &Settings, quad_wid
                     picture_format: latest.format,
                     bare: if stereo { latest.bare.as_ref() } else { None },
                     depth: if stereo { latest.depth.as_ref() } else { None },
+                    fill: None,
                 };
                 // Leonida VR alternating eyes: each half from its eye's newest picture.
                 let alt = if stereo && crate::camfind::alternate_on() {
-                    let eyes = if PAIR_ON.load(Ordering::Relaxed) { &PAIRED_EYES } else { &LATEST_EYES };
+                    let eyes = if PAIR_ON.load(Ordering::Relaxed) && !HYBRID_ON.load(Ordering::Relaxed) { &PAIRED_EYES } else { &LATEST_EYES };
                     let eyes = eyes.lock().unwrap_or_else(|e| e.into_inner());
                     match (&eyes[0], &eyes[1]) {
                         (Some(l), Some(r)) => Some((l.0.clone(), r.0.clone())),
@@ -2330,16 +2360,57 @@ fn copy_to_chain(s: &mut Session, latest: &Latest, settings: &Settings, quad_wid
                 } else {
                     None
                 };
-                *DRAWN_EYE_LOOKS.lock().unwrap_or_else(|e| e.into_inner()) = alt.as_ref().map(|(l, r)| [l.look, r.look]);
-                let draw = |rtv: D3D12_CPU_DESCRIPTOR_HANDLE, eyes: &[Eye]| match &alt {
-                    Some((l, r)) => {
+                // Hybrid: the newest frame (eye `e`) and the other eye's last true one.
+                let hybrid = match &alt {
+                    Some((l, r)) if HYBRID_ON.load(Ordering::Relaxed) => {
+                        let (newest, other, e) = if l.frame >= r.frame { (l, r, 0u8) } else { (r, l, 1u8) };
+                        newest.depth.is_some().then(|| (newest.clone(), other.clone(), e))
+                    }
+                    _ => None,
+                };
+                *DRAWN_EYE_LOOKS.lock().unwrap_or_else(|e| e.into_inner()) = match (&hybrid, &alt) {
+                    (Some((n, _, _)), _) => Some([n.look, n.look]),
+                    (None, Some((l, r))) => Some([l.look, r.look]),
+                    _ => None,
+                };
+                if hybrid.is_some() {
+                    let n = HYBRID_DRAWN.fetch_add(1, Ordering::Relaxed) + 1;
+                    if n == 1 || n % 2700 == 0 {
+                        tracing::warn!("VR EXPERIMENT: hybrid eyes: {n} headset images drawn (one true eye, one by depth)");
+                    }
+                }
+                let draw = |rtv: D3D12_CPU_DESCRIPTOR_HANDLE, eyes: &[Eye]| match (&hybrid, &alt) {
+                    (Some((n, o, e)), _) => {
                         let half = size.0 / 2;
-                        let li = PassInputs { picture: &l.texture, picture_format: l.format, bare: None, depth: None };
-                        let ri = PassInputs { picture: &r.texture, picture_format: r.format, bare: None, depth: None };
+                        // The true eye as drawn; the other moved by the whole
+                        // distance between the cameras (2 x the alternate
+                        // half), as parallel cameras see it: no shift far
+                        // away, baseline x focal / z near.
+                        let b = crate::camfind::alternate_half() * f32::from_bits(XSCALE.load(Ordering::Relaxed));
+                        // From left to right near things move left (+b), from right to left the other way.
+                        let b = if *e == 0 { b } else { -b };
+                        let (true_x, other_x) = if *e == 0 { (0, half) } else { (half, 0) };
+                        let ti = PassInputs { picture: &n.texture, picture_format: n.format, bare: None, depth: None, fill: None };
+                        let oi = PassInputs {
+                            picture: &n.texture,
+                            picture_format: n.format,
+                            bare: n.bare.as_ref(),
+                            depth: n.depth.as_ref(),
+                            fill: Some(&o.texture),
+                        };
+                        let mut found_look = look;
+                        found_look.search = true;
+                        record_colour(&s.device, list, colour, pipeline, slot, &ti, rtv, size.1, &[Eye { x: true_x, width: half, shift: [0.0, 0.0] }], look);
+                        record_colour(&s.device, list, colour, pipeline, slot + 3, &oi, rtv, size.1, &[Eye { x: other_x, width: half, shift: [0.0, b] }], found_look);
+                    }
+                    (None, Some((l, r))) => {
+                        let half = size.0 / 2;
+                        let li = PassInputs { picture: &l.texture, picture_format: l.format, bare: None, depth: None, fill: None };
+                        let ri = PassInputs { picture: &r.texture, picture_format: r.format, bare: None, depth: None, fill: None };
                         record_colour(&s.device, list, colour, pipeline, slot, &li, rtv, size.1, &[Eye { x: 0, width: half, shift: [0.0, 0.0] }], look);
                         record_colour(&s.device, list, colour, pipeline, slot + 3, &ri, rtv, size.1, &[Eye { x: half, width: half, shift: [0.0, 0.0] }], look);
                     }
-                    None => record_colour(&s.device, list, colour, pipeline, slot, &inputs, rtv, size.1, eyes, look),
+                    (None, None) => record_colour(&s.device, list, colour, pipeline, slot, &inputs, rtv, size.1, eyes, look),
                 };
                 let eyes: Vec<Eye> = if stereo {
                     let half = size.0 / 2;
@@ -2571,7 +2642,7 @@ mod tests {
             let mut colour = Colour::new(&device).ok()?;
             let pipeline = colour.pipeline(&device, target_format).expect("the colour pipeline");
             let srgb = target_format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
-            let inputs = PassInputs { picture: &source, picture_format: DXGI_FORMAT_R8G8B8A8_UNORM, bare: None, depth: None };
+            let inputs = PassInputs { picture: &source, picture_format: DXGI_FORMAT_R8G8B8A8_UNORM, bare: None, depth: None, fill: None };
             let look = PassLook { tone, srgb_target: srgb, hud_flat: true, steps: 32, search: false, closest: 0.2, view_depth: false };
             record_colour(&device, &list, &colour, &pipeline, 0, &inputs, rtv1, 2, &[Eye { x: 0, width: 2, shift: [0.0, 0.0] }], look);
             // Read the target back (rows 256 bytes apart).
@@ -2761,7 +2832,7 @@ mod tests {
             let mut colour = Colour::new(&device).ok()?;
             let pipeline = colour.pipeline(&device, DXGI_FORMAT_R8G8B8A8_UNORM).expect("the colour pipeline");
             let frame = DepthFrame { texture: depth.clone(), render: [W as u32, 1], near: 0.05, far: f32::INFINITY, inverted: true };
-            let inputs = PassInputs { picture: &picture, picture_format: DXGI_FORMAT_R8G8B8A8_UNORM, bare: None, depth: Some(&frame) };
+            let inputs = PassInputs { picture: &picture, picture_format: DXGI_FORMAT_R8G8B8A8_UNORM, bare: None, depth: Some(&frame), fill: None };
             let look = PassLook { tone: [0.0, 1.0, 1.0, 1.0], srgb_target: false, hud_flat: true, steps, search, closest, view_depth: false };
             record_colour(&device, &list, &colour, &pipeline, 0, &inputs, rtv, 1, &[Eye { x: 0, width: W as u32, shift }], look);
             list.ResourceBarrier(&[crate::host::transition(&target, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE)]);

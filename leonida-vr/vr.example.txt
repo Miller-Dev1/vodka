@@ -51,3 +51,10 @@ eyehistory = 0
 # the same moment), so moving things don't wobble between the eyes. Adds a
 # frame of delay to the left eye. 0 = each eye shows its newest picture.
 pair = 0
+
+# Hybrid eyes (with alternate on and stereo = 1): every headset image comes
+# from the newest game frame. One eye sees it as drawn (a true view), the
+# other is made from it by depth, and the gaps near edges uncover are filled
+# from that eye's own last true frame. Smooth like alternate = 0, with real
+# 3D and far less edge blur. 0 = off.
+hybrid = 0

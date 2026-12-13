@@ -387,6 +387,11 @@ pub(crate) fn eye_history() -> Option<f32> {
     (v > 0.0 && alternate_on()).then_some(v)
 }
 
+/// Half the eye distance alternating eyes moves the camera by (metres).
+pub(crate) fn alternate_half() -> f32 {
+    f32::from_bits(ALT_BITS.load(Ordering::Relaxed))
+}
+
 /// Whether alternating eyes is on.
 pub(crate) fn alternate_on() -> bool {
     ALT_ON.load(Ordering::Relaxed)
@@ -732,6 +737,7 @@ pub(crate) fn eye_view(address: u64, size: u64) {
         return;
     }
     if ALT_ON.load(Ordering::Relaxed) {
+        crate::vr::note_xscale(f(&bytes, 0x40));
         // A main-camera-shaped block without the upscaler's jitter is not the
         // frame's camera (13 December log: such blocks counted as frames of
         // their own and flipped the eye mid-frame, so the left eye got about
