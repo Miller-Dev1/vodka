@@ -31,3 +31,11 @@ dump = 0           # change the number to save both eyes and the depth beside th
 # Moves the game camera sideways (metres, negative = left) on the card.
 # Testing for true 3D: 0 = off.
 eye = 0
+
+# True 3D (test): alternating eyes. Each game frame is drawn from one eye,
+# the next from the other, and each half of the headset shows its own eye.
+# Value: half the eye distance in metres (0.032 is a normal adult), then
+# optionally a motion factor (1 by default; try 0 or -1 if the picture
+# smears or shimmers). 0 turns it off. Needs stereo = 1 and colour = on,
+# and keep eye = 0. Known issue: car wheels and a few textures sit wrong.
+alternate = 0

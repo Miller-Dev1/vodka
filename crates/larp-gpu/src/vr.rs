@@ -26,6 +26,9 @@
 //!                        # title's submissions to the log (`crate::vrmap`)
 //! eye = 0                # move the game's camera this many metres to the
 //!                        # right (negative: left) on the card, 0 off
+//! alternate = 0          # true 3D: half the eye distance in metres (0.032),
+//!                        # optionally a motion factor after it; 0 off.
+//!                        # Needs stereo = 1 and colour = on
 //! replay = 0             # change the value to run one frame's world a second
 //!                        # time, unchanged (`crate::vrreplay`; can crash)
 //! srgb = on              # the headset image's format (off: linear)
@@ -113,6 +116,8 @@ pub struct Settings {
     pub eye: String,
     /// Change the value to log the main camera's block in full (`crate::camfind::arm_dump`).
     pub camdump: String,
+    /// Alternating eyes: half the eye distance, then the motion factor (`crate::camfind::set_alternate`).
+    pub alternate: String,
     pub view_depth: bool,
     pub srgb: bool,
     pub colour: bool,
@@ -149,6 +154,7 @@ impl Default for Settings {
             replay: String::new(),
             eye: String::new(),
             camdump: String::new(),
+            alternate: String::new(),
             view_depth: false,
             srgb: true,
             colour: true,
@@ -229,6 +235,7 @@ pub fn parse(text: &str) -> Settings {
             "replay" => s.replay = value.clone(),
             "eye" => s.eye = value.clone(),
             "camdump" => s.camdump = value.clone(),
+            "alternate" => s.alternate = value.clone(),
             "view" => s.view_depth = v == "depth",
             "srgb" => s.srgb = switch(v).unwrap_or(s.srgb),
             "colour" | "color" => s.colour = switch(v).unwrap_or(s.colour),
@@ -508,7 +515,7 @@ struct Slots {
     next: usize,
     /// Textures of an earlier size, kept (the VR thread may still copy).
     old: Vec<ID3D12Resource>,
-    pending: Option<(usize, Option<Look>, bool, Option<DepthFrame>)>,
+    pending: Option<(usize, Option<Look>, bool, Option<DepthFrame>, u8)>,
 }
 
 /// A frame's depth (a texture of ours, common between uses) and how to read
@@ -561,6 +568,15 @@ static DEPTH_RING: Mutex<Option<Com<DepthRing>>> = Mutex::new(None);
 /// submitted; then the last submitted, until a present takes it.
 static DEPTH_PENDING: Mutex<Vec<(usize, Com<DepthFrame>)>> = Mutex::new(Vec::new());
 static DEPTH_SUBMITTED: Mutex<Option<Com<DepthFrame>>> = Mutex::new(None);
+/// Leonida VR alternating eyes: each upscaler list's eye until it is
+/// submitted, then the eye of the frame about to be presented (0 none,
+/// 1 left, 2 right).
+static EYE_PENDING: Mutex<Vec<(usize, u8)>> = Mutex::new(Vec::new());
+static EYE_SUBMITTED: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+static EYE_MISSES: AtomicU64 = AtomicU64::new(0);
+static EYE_HITS: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+/// The newest picture of each eye.
+static LATEST_EYES: Mutex<[Option<Com<Latest>>; 2]> = Mutex::new([None, None]);
 static BARE_AT_PRESENT: Mutex<Option<Com<ID3D12Resource>>> = Mutex::new(None);
 static DEPTH_COPIED: AtomicU64 = AtomicU64::new(0);
 /// The pass's constants for each eye (its first column), last drawn.
@@ -604,6 +620,41 @@ pub fn xscale_for(fov: f32, aspect: f32) -> Option<f32> {
 pub(crate) fn dispatched(list: &crate::host::HostList, title_list: crate::object::This, d: &crate::dlssfg::Dispatched) {
     crate::vrmap::upscaler(list);
     crate::vrreplay::upscaler(list);
+    if crate::camfind::alternate_on() {
+        let key = crate::list::submitted_as(title_list) as usize;
+        match crate::camfind::eye_for_jitter(d.jitter, d.render) {
+            Some(eye) => {
+                let n = EYE_HITS[usize::from(eye)].fetch_add(1, Ordering::Relaxed) + 1;
+                if n == 1 || n % 600 == 0 {
+                    tracing::warn!(
+                        "VR EXPERIMENT: alternating eyes: upscaler frames matched left {} right {}, missed {}, camera frames {}",
+                        EYE_HITS[0].load(Ordering::Relaxed),
+                        EYE_HITS[1].load(Ordering::Relaxed),
+                        EYE_MISSES.load(Ordering::Relaxed),
+                        crate::camfind::alternate_frames()
+                    );
+                }
+                let mut pending = EYE_PENDING.lock().unwrap_or_else(|e| e.into_inner());
+                pending.retain(|(k, _)| *k != key);
+                pending.push((key, eye));
+                let n = pending.len();
+                if n > 16 {
+                    pending.drain(..n - 16);
+                }
+            }
+            None => {
+                let n = EYE_MISSES.fetch_add(1, Ordering::Relaxed) + 1;
+                if n == 1 || n % 300 == 0 {
+                    tracing::warn!(
+                        "VR EXPERIMENT: alternating eyes: an upscaler frame with no known eye ({n} so far; jitter {:?}, render {:?}, newest camera jitters {:?})",
+                        d.jitter,
+                        d.render,
+                        crate::camfind::recent_jitters(d.render)
+                    );
+                }
+            }
+        }
+    }
     if !stereo_wanted() {
         return;
     }
@@ -685,6 +736,17 @@ pub(crate) fn dispatched(list: &crate::host::HostList, title_list: crate::object
 
 /// The title submits `lists` (`crate::dlssfg::submitted`).
 pub(crate) fn submitted(lists: &[crate::object::This]) {
+    {
+        let mut eyes = EYE_PENDING.lock().unwrap_or_else(|e| e.into_inner());
+        if !eyes.is_empty() {
+            for &l in lists {
+                if let Some(at) = eyes.iter().position(|(k, _)| *k == l as usize) {
+                    let (_, eye) = eyes.remove(at);
+                    EYE_SUBMITTED.store(eye + 1, Ordering::Relaxed);
+                }
+            }
+        }
+    }
     let mut pending = DEPTH_PENDING.lock().unwrap_or_else(|e| e.into_inner());
     if pending.is_empty() {
         return;
@@ -734,7 +796,7 @@ pub(crate) fn record_copy(device: &ID3D12Device, list: &ID3D12GraphicsCommandLis
     let mut guard = SLOTS.lock().unwrap_or_else(|e| e.into_inner());
     if guard.as_ref().is_none_or(|s| s.0.size != size || s.0.format != desc.Format) {
         let mut textures = Vec::new();
-        for _ in 0..6 {
+        for _ in 0..8 {
             let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
             let made = D3D12_RESOURCE_DESC {
                 Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
@@ -762,7 +824,7 @@ pub(crate) fn record_copy(device: &ID3D12Device, list: &ID3D12GraphicsCommandLis
                 }
             }
         }
-        let bare = textures.split_off(3);
+        let bare = textures.split_off(4);
         let old = guard.take().map(|s| {
             let mut s = s.0;
             s.old.append(&mut s.textures);
@@ -817,7 +879,8 @@ pub(crate) fn record_copy(device: &ID3D12Device, list: &ID3D12GraphicsCommandLis
         }
         depth = DEPTH_SUBMITTED.lock().unwrap_or_else(|e| e.into_inner()).take().map(|d| d.0);
     }
-    slots.pending = Some((i, look, has_bare, depth));
+    let eye = EYE_SUBMITTED.swap(0, Ordering::Relaxed);
+    slots.pending = Some((i, look, has_bare, depth, eye));
 }
 
 /// After the present's list went to the graphics queue, whose fence is now
@@ -827,7 +890,7 @@ pub(crate) fn presented(value: u64, frame: u64) {
     crate::vrreplay::presented();
     let mut guard = SLOTS.lock().unwrap_or_else(|e| e.into_inner());
     let Some(Com(slots)) = guard.as_mut() else { return };
-    let Some((i, look, has_bare, depth)) = slots.pending.take() else { return };
+    let Some((i, look, has_bare, depth, eye)) = slots.pending.take() else { return };
     let latest = Latest {
         texture: slots.textures[i].clone(),
         bare: has_bare.then(|| slots.bare[i].clone()),
@@ -838,6 +901,9 @@ pub(crate) fn presented(value: u64, frame: u64) {
         look,
         frame,
     };
+    if eye != 0 {
+        LATEST_EYES.lock().unwrap_or_else(|e| e.into_inner())[usize::from(eye - 1)] = Some(Com(latest.clone()));
+    }
     *LATEST.lock().unwrap_or_else(|e| e.into_inner()) = Some(Com(latest));
     COPIED.fetch_add(1, Ordering::Relaxed);
 }
@@ -1363,6 +1429,9 @@ fn run() {
             if next.map != settings.map && maps_seen > 0 {
                 maps += 1;
                 crate::vrmap::arm(maps);
+            }
+            if next.alternate != settings.alternate && !next.alternate.is_empty() {
+                crate::camfind::set_alternate(&next.alternate);
             }
             if next.camdump != settings.camdump && !settings.camdump.is_empty() {
                 crate::camfind::arm_dump();
@@ -2192,6 +2261,26 @@ fn copy_to_chain(s: &mut Session, latest: &Latest, settings: &Settings, quad_wid
                     bare: if stereo { latest.bare.as_ref() } else { None },
                     depth: if stereo { latest.depth.as_ref() } else { None },
                 };
+                // Leonida VR alternating eyes: each half from its eye's newest picture.
+                let alt = if stereo && crate::camfind::alternate_on() {
+                    let eyes = LATEST_EYES.lock().unwrap_or_else(|e| e.into_inner());
+                    match (&eyes[0], &eyes[1]) {
+                        (Some(l), Some(r)) => Some((l.0.clone(), r.0.clone())),
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                let draw = |rtv: D3D12_CPU_DESCRIPTOR_HANDLE, eyes: &[Eye]| match &alt {
+                    Some((l, r)) => {
+                        let half = size.0 / 2;
+                        let li = PassInputs { picture: &l.texture, picture_format: l.format, bare: None, depth: None };
+                        let ri = PassInputs { picture: &r.texture, picture_format: r.format, bare: None, depth: None };
+                        record_colour(&s.device, list, colour, pipeline, slot, &li, rtv, size.1, &[Eye { x: 0, width: half, shift: [0.0, 0.0] }], look);
+                        record_colour(&s.device, list, colour, pipeline, slot + 3, &ri, rtv, size.1, &[Eye { x: half, width: half, shift: [0.0, 0.0] }], look);
+                    }
+                    None => record_colour(&s.device, list, colour, pipeline, slot, &inputs, rtv, size.1, eyes, look),
+                };
                 let eyes: Vec<Eye> = if stereo {
                     let half = size.0 / 2;
                     let sign = if settings.stereo < 0 { -1.0 } else { 1.0 };
@@ -2211,7 +2300,7 @@ fn copy_to_chain(s: &mut Session, latest: &Latest, settings: &Settings, quad_wid
                                 D3D12_RESOURCE_STATE_COPY_SOURCE,
                                 D3D12_RESOURCE_STATE_RENDER_TARGET,
                             )]);
-                            record_colour(&s.device, list, colour, pipeline, slot, &inputs, cache_rtv, size.1, &eyes, look);
+                            draw(cache_rtv, &eyes);
                             list.ResourceBarrier(&[crate::host::transition(
                                 cache,
                                 D3D12_RESOURCE_STATE_RENDER_TARGET,
@@ -2230,7 +2319,7 @@ fn copy_to_chain(s: &mut Session, latest: &Latest, settings: &Settings, quad_wid
                             D3D12_RESOURCE_STATE_RENDER_TARGET,
                         )]);
                     }
-                    _ => record_colour(&s.device, list, colour, pipeline, slot, &inputs, target, size.1, &eyes, look),
+                    _ => draw(target, &eyes),
                 }
             }
             _ => {

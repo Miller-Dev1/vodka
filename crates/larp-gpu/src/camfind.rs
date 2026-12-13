@@ -338,7 +338,87 @@ fn eye_file() -> Option<&'static std::path::PathBuf> {
 /// Whether the eye shift is set (non-zero): the draw code looks at views then.
 #[inline]
 pub(crate) fn eye_active() -> bool {
-    EYE_ON.load(Ordering::Relaxed) || crate::vr::look_on() || DUMPS_LEFT.load(Ordering::Relaxed) > 0
+    EYE_ON.load(Ordering::Relaxed) || crate::vr::look_on() || DUMPS_LEFT.load(Ordering::Relaxed) > 0 || ALT_ON.load(Ordering::Relaxed)
+}
+
+// ---------------------------------------------------------------------------
+// Leonida VR: alternating eyes (`alternate` in vr.txt). Each frame's main
+// camera is moved half the eye distance to one side, the next frame's to
+// the other: the left eye sees the even frames, the right eye the odd ones.
+// The move is the position mode (`p`), which keeps the game's
+// camera-relative drawing consistent (13 December dumps). The block's
+// second view set is the frame before's camera, here the other eye's, so
+// its translation gets the eyes' distance as well (times `mv`, to try the
+// sign), or the upscaler would see no motion between the eyes.
+//
+// A frame is known by its camera (rotation and the upscaler's jitter,
+// which changes every frame): the first block of a new camera takes the
+// other eye from the last. The upscaler's dispatch then finds its frame's
+// eye by its jitter ([`eye_for_jitter`]).
+
+static ALT_ON: AtomicBool = AtomicBool::new(false);
+static ALT_BITS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static ALT_MV_BITS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+/// Recent frames: camera signature, the projection's jitter terms, eye (0 left, 1 right).
+static ALT_FRAMES: Mutex<Vec<(u64, [f32; 2], u8)>> = Mutex::new(Vec::new());
+static ALT_FRAMES_SEEN: AtomicU64 = AtomicU64::new(0);
+
+/// Whether alternating eyes is on.
+pub(crate) fn alternate_on() -> bool {
+    ALT_ON.load(Ordering::Relaxed)
+}
+
+/// `"<metres> [mv]"`: half the eye distance (0 off, clamped to 0.1 m) and
+/// the motion correction's factor (default 1).
+pub(crate) fn set_alternate(text: &str) {
+    let mut words = text.split_whitespace();
+    let metres = words.next().and_then(|w| w.parse::<f32>().ok()).filter(|v| v.is_finite()).unwrap_or(0.0).clamp(0.0, 0.1);
+    let mv = words.next().and_then(|w| w.parse::<f32>().ok()).filter(|v| v.is_finite()).unwrap_or(1.0).clamp(-2.0, 2.0);
+    ALT_BITS.store(metres.to_bits(), Ordering::Relaxed);
+    ALT_MV_BITS.store(mv.to_bits(), Ordering::Relaxed);
+    ALT_ON.store(metres > 0.0, Ordering::Relaxed);
+    tracing::warn!("VR EXPERIMENT: alternating eyes now {metres} m to each side, motion correction x{mv} (0 is off)");
+}
+
+/// The eye of the frame a block belongs to, assigning one to a new frame.
+fn alt_eye(bytes: &[u8]) -> u8 {
+    let sig = bytes[..0x30].iter().chain(&bytes[0x60..0x68]).fold(0xcbf2_9ce4_8422_2325u64, |h, &x| (h ^ u64::from(x)).wrapping_mul(0x100_0000_01b3));
+    let mut frames = ALT_FRAMES.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(&(_, _, eye)) = frames.iter().rev().find(|(s, _, _)| *s == sig) {
+        return eye;
+    }
+    let eye = frames.last().map_or(0, |&(_, _, e)| 1 - e);
+    frames.push((sig, [f(bytes, 0x60), f(bytes, 0x64)], eye));
+    let n = frames.len();
+    if n > 32 {
+        frames.drain(..n - 32);
+    }
+    ALT_FRAMES_SEEN.fetch_add(1, Ordering::Relaxed);
+    eye
+}
+
+/// The eye of the frame whose upscaler jitter (render pixels) is `jitter`.
+pub(crate) fn eye_for_jitter(jitter: [f32; 2], render: [u32; 2]) -> Option<u8> {
+    let frames = ALT_FRAMES.lock().unwrap_or_else(|e| e.into_inner());
+    let want = [jitter[0].abs(), jitter[1].abs()];
+    let w = [render[0].max(1) as f32 / 2.0, render[1].max(1) as f32 / 2.0];
+    frames
+        .iter()
+        .rev()
+        .find(|(_, j, _)| (j[0].abs() * w[0] - want[0]).abs() < 0.03 && (j[1].abs() * w[1] - want[1]).abs() < 0.03)
+        .map(|&(_, _, e)| e)
+}
+
+/// The newest frames' jitter in render pixels (for the log).
+pub(crate) fn recent_jitters(render: [u32; 2]) -> Vec<[f32; 2]> {
+    let frames = ALT_FRAMES.lock().unwrap_or_else(|e| e.into_inner());
+    let w = [render[0].max(1) as f32 / 2.0, render[1].max(1) as f32 / 2.0];
+    frames.iter().rev().take(4).map(|(_, j, _)| [j[0] * w[0], j[1] * w[1]]).collect()
+}
+
+/// How many frames have been given an eye so far.
+pub(crate) fn alternate_frames() -> u64 {
+    ALT_FRAMES_SEEN.load(Ordering::Relaxed)
 }
 
 /// Leonida VR: main-camera blocks still to write to the log in full
@@ -612,6 +692,27 @@ pub(crate) fn eye_view(address: u64, size: u64) {
     let hash = |b: &[u8]| b.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &x| (h ^ u64::from(x)).wrapping_mul(0x100_0000_01b3));
     let written = WRITTEN.get_or_init(Default::default);
     if written.lock().unwrap_or_else(|e| e.into_inner()).get(&address) == Some(&hash(&bytes)) {
+        return;
+    }
+    if ALT_ON.load(Ordering::Relaxed) {
+        let eye = alt_eye(&bytes);
+        if !writable(address, bytes.len()) {
+            return;
+        }
+        let d = f32::from_bits(ALT_BITS.load(Ordering::Relaxed));
+        let s = if eye == 0 { -1.0 } else { 1.0 };
+        shift_block(&mut bytes, s * d, b'p');
+        let mv = f32::from_bits(ALT_MV_BITS.load(Ordering::Relaxed));
+        if mv != 0.0 {
+            shift_block(&mut bytes, mv * 2.0 * s * d, b'r');
+        }
+        // SAFETY: committed read-write memory (checked), the title's block.
+        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), address as *mut u8, bytes.len()) };
+        let mut w = written.lock().unwrap_or_else(|e| e.into_inner());
+        if w.len() > 4096 {
+            w.clear();
+        }
+        w.insert(address, hash(&bytes));
         return;
     }
     let metres = f32::from_bits(EYE_BITS.load(Ordering::Relaxed));
