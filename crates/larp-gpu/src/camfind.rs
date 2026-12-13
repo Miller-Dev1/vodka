@@ -312,6 +312,22 @@ static EYE_BITS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::ne
 static EYE_MODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(b'm');
 static EYE_ON: AtomicBool = AtomicBool::new(false);
 static EYE_SHIFTED: AtomicU64 = AtomicU64::new(0);
+static EYE_SKIPPED_OTHER: AtomicU64 = AtomicU64::new(0);
+static EYE_SKIPPED_OWNED: AtomicU64 = AtomicU64::new(0);
+
+/// Whether a per-view block is the main camera's: a perspective projection
+/// (+0x40, row vectors: [2][3] = +-1, [3][3] = 0) with a widescreen aspect
+/// (y scale over x scale between 1.3 and 2.6) and a horizontal field of
+/// view the player would use (50 to 140 degrees).
+fn is_main_camera(bytes: &[u8]) -> bool {
+    let p = |i: usize, j: usize| f(bytes, 0x40 + 16 * i + 4 * j);
+    if (p(3, 3)).abs() > 1e-3 || (p(2, 3).abs() - 1.0).abs() > 1e-3 || p(0, 0) <= 0.0 || p(1, 1) <= 0.0 {
+        return false;
+    }
+    let aspect = p(1, 1) / p(0, 0);
+    let hfov = 2.0 * (1.0 / p(0, 0)).atan().to_degrees();
+    (1.3..=2.6).contains(&aspect) && (50.0..=140.0).contains(&hfov)
+}
 
 fn eye_file() -> Option<&'static std::path::PathBuf> {
     static FILE: OnceLock<Option<std::path::PathBuf>> = OnceLock::new();
@@ -517,8 +533,23 @@ pub(crate) fn eye_view(address: u64, size: u64) {
     if size < 0x1E0 {
         return;
     }
+    // Leonida VR: a block the card owns is not read (its title bytes are
+    // stale) and not moved: the move would not reach the card.
+    if crate::regions::touches_taken(address as usize, 0x1E0) {
+        EYE_SKIPPED_OWNED.fetch_add(1, Ordering::Relaxed);
+        return;
+    }
     let mut bytes = [0u8; 0x1E0];
     if !crate::host::read_into(address as *const u8, &mut bytes) || !is_view_block(&bytes) {
+        return;
+    }
+    // Only the main camera moves (13 December: moving every view block also
+    // moved the shadow, light and reflection cameras, whose results are then
+    // applied with matrices that were not moved: black patches, broken
+    // wheels). The main camera is a widescreen perspective; the others are
+    // orthographic (sun), square (lights, cube faces) or far narrower.
+    if !is_main_camera(&bytes) {
+        EYE_SKIPPED_OTHER.fetch_add(1, Ordering::Relaxed);
         return;
     }
     // A block shifted already holds what was written (the position mode
@@ -552,7 +583,11 @@ pub(crate) fn eye_view(address: u64, size: u64) {
     }
     let n = EYE_SHIFTED.fetch_add(1, Ordering::Relaxed) + 1;
     if n == 1 || n % 2000 == 0 {
-        tracing::warn!("VR EXPERIMENT: GPU eye shift: {n} per-view blocks shifted (last {address:#x})");
+        tracing::warn!(
+            "VR EXPERIMENT: GPU eye shift: {n} main-camera blocks shifted (last {address:#x}); left alone: {} other cameras, {} in card-owned memory",
+            EYE_SKIPPED_OTHER.load(Ordering::Relaxed),
+            EYE_SKIPPED_OWNED.load(Ordering::Relaxed)
+        );
     }
 }
 
