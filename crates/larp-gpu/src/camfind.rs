@@ -336,6 +336,20 @@ pub fn parse_eye(text: &str) -> (f32, u8) {
     (metres, mode)
 }
 
+/// Leonida VR: the shift from `vr.txt` (`eye = 0.032`, `eye = 0.032 p`,
+/// `eye = 0` off), the same text as the file's.
+pub(crate) fn set_eye(text: &str) {
+    let (metres, mode) = parse_eye(text);
+    EYE_BITS.store(metres.to_bits(), Ordering::Relaxed);
+    EYE_MODE.store(mode, Ordering::Relaxed);
+    EYE_ON.store(metres != 0.0, Ordering::Relaxed);
+    tracing::warn!(
+        "VR EXPERIMENT: GPU eye shift now {metres} m, mode {} ({} blocks shifted so far)",
+        mode as char,
+        EYE_SHIFTED.load(Ordering::Relaxed)
+    );
+}
+
 /// Re-reads the file (from [`set_camera`], every 15 game ticks).
 fn eye_poll() {
     let Some(path) = eye_file() else { return };

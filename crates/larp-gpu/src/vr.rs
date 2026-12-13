@@ -24,6 +24,8 @@
 //!                        # the depth beside this file (to check stereo)
 //! map = 0                # change the value to write one frame's map of the
 //!                        # title's submissions to the log (`crate::vrmap`)
+//! eye = 0                # move the game's camera this many metres to the
+//!                        # right (negative: left) on the card, 0 off
 //! replay = 0             # change the value to run one frame's world a second
 //!                        # time, unchanged (`crate::vrreplay`; can crash)
 //! srgb = on              # the headset image's format (off: linear)
@@ -107,6 +109,8 @@ pub struct Settings {
     pub map: String,
     /// Change the value to run one frame's world again (`crate::vrreplay`).
     pub replay: String,
+    /// The camera moved sideways, in metres (`crate::camfind::set_eye`).
+    pub eye: String,
     pub view_depth: bool,
     pub srgb: bool,
     pub colour: bool,
@@ -141,6 +145,7 @@ impl Default for Settings {
             dump: String::new(),
             map: String::new(),
             replay: String::new(),
+            eye: String::new(),
             view_depth: false,
             srgb: true,
             colour: true,
@@ -219,6 +224,7 @@ pub fn parse(text: &str) -> Settings {
             "dump" => s.dump = value.clone(),
             "map" => s.map = value.clone(),
             "replay" => s.replay = value.clone(),
+            "eye" => s.eye = value.clone(),
             "view" => s.view_depth = v == "depth",
             "srgb" => s.srgb = switch(v).unwrap_or(s.srgb),
             "colour" | "color" => s.colour = switch(v).unwrap_or(s.colour),
@@ -1353,6 +1359,9 @@ fn run() {
             if next.map != settings.map && maps_seen > 0 {
                 maps += 1;
                 crate::vrmap::arm(maps);
+            }
+            if next.eye != settings.eye && !next.eye.is_empty() {
+                crate::camfind::set_eye(&next.eye);
             }
             if next.replay != settings.replay && !settings.replay.is_empty() && maps_seen > 0 {
                 replays += 1;

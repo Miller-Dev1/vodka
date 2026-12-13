@@ -27,3 +27,7 @@ steps = 16
 hud = flat         # flat: keep the HUD on the screen (needs the HUD-less capture) | warp
 view = picture     # depth: show the distance the pass reads (checking)
 dump = 0           # change the number to save both eyes and the depth beside this file
+
+# Moves the game camera sideways (metres, negative = left) on the card.
+# Testing for true 3D: 0 = off.
+eye = 0
