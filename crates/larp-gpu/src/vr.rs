@@ -111,6 +111,8 @@ pub struct Settings {
     pub replay: String,
     /// The camera moved sideways, in metres (`crate::camfind::set_eye`).
     pub eye: String,
+    /// Change the value to log the main camera's block in full (`crate::camfind::arm_dump`).
+    pub camdump: String,
     pub view_depth: bool,
     pub srgb: bool,
     pub colour: bool,
@@ -146,6 +148,7 @@ impl Default for Settings {
             map: String::new(),
             replay: String::new(),
             eye: String::new(),
+            camdump: String::new(),
             view_depth: false,
             srgb: true,
             colour: true,
@@ -225,6 +228,7 @@ pub fn parse(text: &str) -> Settings {
             "map" => s.map = value.clone(),
             "replay" => s.replay = value.clone(),
             "eye" => s.eye = value.clone(),
+            "camdump" => s.camdump = value.clone(),
             "view" => s.view_depth = v == "depth",
             "srgb" => s.srgb = switch(v).unwrap_or(s.srgb),
             "colour" | "color" => s.colour = switch(v).unwrap_or(s.colour),
@@ -1359,6 +1363,9 @@ fn run() {
             if next.map != settings.map && maps_seen > 0 {
                 maps += 1;
                 crate::vrmap::arm(maps);
+            }
+            if next.camdump != settings.camdump && !settings.camdump.is_empty() {
+                crate::camfind::arm_dump();
             }
             if next.eye != settings.eye && !next.eye.is_empty() {
                 crate::camfind::set_eye(&next.eye);

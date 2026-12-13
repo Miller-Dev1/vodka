@@ -338,7 +338,44 @@ fn eye_file() -> Option<&'static std::path::PathBuf> {
 /// Whether the eye shift is set (non-zero): the draw code looks at views then.
 #[inline]
 pub(crate) fn eye_active() -> bool {
-    EYE_ON.load(Ordering::Relaxed) || crate::vr::look_on()
+    EYE_ON.load(Ordering::Relaxed) || crate::vr::look_on() || DUMPS_LEFT.load(Ordering::Relaxed) > 0
+}
+
+/// Leonida VR: main-camera blocks still to write to the log in full
+/// (`camdump` in vr.txt), each as 30 rows of four numbers.
+static DUMPS_LEFT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static DUMP_LAST: Mutex<Option<(u64, Instant)>> = Mutex::new(None);
+
+/// From the settings thread: write the next main-camera blocks to the log.
+pub(crate) fn arm_dump() {
+    DUMPS_LEFT.store(8, Ordering::Release);
+    tracing::warn!("VR EXPERIMENT: camera dump armed: the next 8 main-camera blocks, about 40 ms apart");
+}
+
+fn dump_block(address: u64, bytes: &[u8]) {
+    if DUMPS_LEFT.load(Ordering::Relaxed) == 0 {
+        return;
+    }
+    {
+        let mut last = DUMP_LAST.lock().unwrap_or_else(|e| e.into_inner());
+        if last.is_some_and(|(_, t)| t.elapsed().as_millis() < 40) {
+            return;
+        }
+        *last = Some((address, Instant::now()));
+    }
+    let left = DUMPS_LEFT.fetch_sub(1, Ordering::AcqRel).saturating_sub(1);
+    let mut text = String::new();
+    for row in 0..30 {
+        let at = row * 16;
+        text.push_str(&format!(
+            "\n  +{at:03x}: {:>12.5} {:>12.5} {:>12.5} {:>12.5}",
+            f(bytes, at),
+            f(bytes, at + 4),
+            f(bytes, at + 8),
+            f(bytes, at + 12)
+        ));
+    }
+    tracing::warn!("VR CAMDUMP {address:#x} ({left} left){text}");
 }
 
 /// `"<metres> [m|p]"`: the shift (clamped to ±0.5 m; anything else 0) and the mode.
@@ -568,6 +605,7 @@ pub(crate) fn eye_view(address: u64, size: u64) {
         EYE_SKIPPED_OTHER.fetch_add(1, Ordering::Relaxed);
         return;
     }
+    dump_block(address, &bytes);
     // A block shifted already holds what was written (the position mode
     // leaves it a view block): the hash of what was last written there.
     static WRITTEN: OnceLock<Mutex<HashMap<u64, u64>>> = OnceLock::new();
