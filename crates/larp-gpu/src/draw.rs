@@ -4066,6 +4066,11 @@ impl State {
         if crate::camfind::active() || crate::camfind::eye_active() {
             self.camfind_tables(&p.stages, compute);
         }
+        // Leonida VR: the frame map counts this draw or dispatch (`crate::vrmap`).
+        if crate::vrmap::counting() {
+            let views = self.constant_views(&p.stages, compute);
+            crate::vrmap::bound(list, compute, &views);
+        }
         // The pass that gave a depth plane what shaders wrote to its twin
         // (`HostList::twin_out`) left the list with state of its own.
         if list.pass_state_left() {
@@ -5983,6 +5988,26 @@ impl State {
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
         }
+    }
+
+    /// Leonida VR: the constant views (address, size) the stages read
+    /// through their view tables, for the frame map (`crate::vrmap`).
+    fn constant_views(&self, stages: &[crate::pipeline::host::Stage], compute: bool) -> Vec<(u64, u32)> {
+        let mut out = Vec::new();
+        for stage in stages {
+            for u in stage.translated().used.iter().filter(|u| u.root == RootType::Table && u.kind != ResourceType::Sampler) {
+                let Some(Root::Table(table)) = self.roots_ref(compute).get(usize::from(u.slot)) else {
+                    continue;
+                };
+                if let Some(View::Constant(address, size)) = crate::descriptor::view(table + u64::from(u.table_offset_dwords) * 4)
+                    && address != 0
+                    && size != 0
+                {
+                    out.push((address, size));
+                }
+            }
+        }
+        out
     }
 
     /// Leonida VR: the constant views the stages read through their view

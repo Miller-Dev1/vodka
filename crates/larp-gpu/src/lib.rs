@@ -68,6 +68,7 @@ pub mod capture;
 // Leonida VR: the headset (`vr`) and the camera finder / per-view block tools (`camfind`).
 pub mod camfind;
 pub mod vr;
+mod vrmap;
 pub mod console;
 pub mod copyback;
 #[cfg(feature = "diagnostics")]

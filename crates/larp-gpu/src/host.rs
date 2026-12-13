@@ -10247,6 +10247,8 @@ impl Host {
             crate::cardzones::sending(self, queue);
             // SAFETY: closed lists and our queue.
             unsafe { crate::residency::execute(&self.queues[queue], lists) };
+            // Leonida VR: the frame map (`crate::vrmap`).
+            crate::vrmap::sent(queue, self.queues[queue].as_raw() as usize, lists);
         }
         #[cfg(feature = "diagnostics")]
         {
@@ -10285,6 +10287,8 @@ impl Host {
                     crate::cardzones::sending(self, queue);
                     // SAFETY: closed lists and our queue.
                     unsafe { crate::residency::execute(&self.queues[queue], &lists[a..b]) };
+                    // Leonida VR: the frame map (`crate::vrmap`).
+                    crate::vrmap::sent(queue, self.queues[queue].as_raw() as usize, &lists[a..b]);
                     marks.push(self.signal(submitted, queue)?);
                     crate::queues::marked(queue);
                     start = b;

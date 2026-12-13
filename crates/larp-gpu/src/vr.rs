@@ -22,6 +22,8 @@
 //! view = picture         # depth: show the distance the pass reads (checking)
 //! dump = 0               # change the value to save the headset picture and
 //!                        # the depth beside this file (to check stereo)
+//! map = 0                # change the value to write one frame's map of the
+//!                        # title's submissions to the log (`crate::vrmap`)
 //! srgb = on              # the headset image's format (off: linear)
 //! colour = on            # draw the picture with the colour controls below
 //!                        # (off: a plain copy at full size)
@@ -99,6 +101,8 @@ pub struct Settings {
     pub roll: f32,
     pub recenter: String,
     pub dump: String,
+    /// Change the value to write the frame map (`crate::vrmap`).
+    pub map: String,
     pub view_depth: bool,
     pub srgb: bool,
     pub colour: bool,
@@ -131,6 +135,7 @@ impl Default for Settings {
             roll: 0.0,
             recenter: String::new(),
             dump: String::new(),
+            map: String::new(),
             view_depth: false,
             srgb: true,
             colour: true,
@@ -207,6 +212,7 @@ pub fn parse(text: &str) -> Settings {
             "roll" => s.roll = number(v, -4.0, 4.0).unwrap_or(s.roll),
             "recenter" | "recentre" => s.recenter = value.clone(),
             "dump" => s.dump = value.clone(),
+            "map" => s.map = value.clone(),
             "view" => s.view_depth = v == "depth",
             "srgb" => s.srgb = switch(v).unwrap_or(s.srgb),
             "colour" | "color" => s.colour = switch(v).unwrap_or(s.colour),
@@ -580,6 +586,7 @@ pub fn xscale_for(fov: f32, aspect: f32) -> Option<f32> {
 /// depth is copied into a texture of ours on `list`, for the present that
 /// follows `title_list`'s submission.
 pub(crate) fn dispatched(list: &crate::host::HostList, title_list: crate::object::This, d: &crate::dlssfg::Dispatched) {
+    crate::vrmap::upscaler(list);
     if !stereo_wanted() {
         return;
     }
@@ -799,6 +806,7 @@ pub(crate) fn record_copy(device: &ID3D12Device, list: &ID3D12GraphicsCommandLis
 /// After the present's list went to the graphics queue, whose fence is now
 /// at `value`: the copy recorded last is the newest picture.
 pub(crate) fn presented(value: u64, frame: u64) {
+    crate::vrmap::presented();
     let mut guard = SLOTS.lock().unwrap_or_else(|e| e.into_inner());
     let Some(Com(slots)) = guard.as_mut() else { return };
     let Some((i, look, has_bare, depth)) = slots.pending.take() else { return };
@@ -1323,12 +1331,21 @@ fn run() {
     let mut read_at = Instant::now() - Duration::from_secs(10);
     let mut retry_at = Instant::now();
     let mut last_error = String::new();
+    let mut maps = 0u32;
+    let mut maps_seen = 0u32;
     loop {
         if read_at.elapsed() >= Duration::from_millis(500) {
             let next = read_settings();
             if next != settings {
                 tracing::warn!("VR EXPERIMENT: headset settings now {next:?}");
             }
+            // Leonida VR: a changed `map` value writes one frame's map
+            // (`crate::vrmap`); the value read at start only sets the base.
+            if next.map != settings.map && maps_seen > 0 {
+                maps += 1;
+                crate::vrmap::arm(maps);
+            }
+            maps_seen += 1;
             settings = next;
             read_at = Instant::now();
             if !(settings.on && session.as_ref().is_some_and(|s| s.running)) {
