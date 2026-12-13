@@ -1309,8 +1309,8 @@ struct Session {
 
 impl Drop for Session {
     fn drop(&mut self) {
-        // Our copies into the swapchain finish before it goes.
-        wait_fence(&self.fence, self.fenced);
+        // Our copies, and the runtime's, finish before the swapchain goes.
+        drain_queue(&self.queue, &self.fence, &mut self.fenced);
     }
 }
 
@@ -1494,9 +1494,10 @@ fn ensure_chain(s: &mut Session, latest: &Latest, settings: &Settings) -> Result
     if s.chain.as_ref().is_some_and(|c| c.made_for == made_for) {
         return Ok(());
     }
+    // Everything on our queue has run (ours and the runtime's) before the
+    // old images go: `xrb_swapchain` destroys the old swapchain at once.
+    drain_queue(&s.queue, &s.fence, &mut s.fenced);
     s.chain = None;
-    // Every copy into the old images has finished.
-    wait_fence(&s.fence, s.fenced);
     let mut offered = [0i64; 64];
     // SAFETY: our buffer and its length.
     let n = unsafe { xrb_formats(offered.as_mut_ptr(), offered.len() as i32) }.max(0) as usize;
@@ -1753,6 +1754,23 @@ fn dump_pictures(
         path.display()
     ));
     Ok(said.join("; "))
+}
+
+/// Waits until the card has run everything on our queue: our copies and
+/// the runtime's own work there. SteamVR's OpenXR runtime puts its copy of
+/// each released swapchain image on the queue the session was given, after
+/// our last signal, so waiting for that signal alone can let a swapchain be
+/// destroyed while the card still reads its images (a device removal: seen
+/// once in three switches of `colour` on SteamVR, 13 December 2026).
+fn drain_queue(queue: &ID3D12CommandQueue, fence: &ID3D12Fence, fenced: &mut u64) {
+    *fenced += 1;
+    // SAFETY: our queue and fence.
+    if unsafe { queue.Signal(fence, *fenced) }.is_ok() {
+        wait_fence(fence, *fenced);
+    } else {
+        *fenced -= 1;
+        wait_fence(fence, *fenced);
+    }
 }
 
 fn wait_fence(fence: &ID3D12Fence, value: u64) {
