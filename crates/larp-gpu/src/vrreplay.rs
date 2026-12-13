@@ -7,7 +7,7 @@
 //! camera is moved.
 //!
 //! What it does, once per change of the value:
-//! 1. At the next present it starts collecting: every submission of the
+//! 1. After the next upscaler submission it starts collecting: every submission of the
 //!    title's lists to a host queue (`Host::send_lists` / `send_groups`,
 //!    [`sent`]) is kept, its lists referenced, and every recycling of host
 //!    lists (`crate::list::recycle`) is held back ([`defer`]), so the lists,
@@ -34,10 +34,13 @@ use std::time::{Duration, Instant};
 use windows::Win32::Graphics::Direct3D12::{ID3D12CommandList, ID3D12CommandQueue, ID3D12Device, ID3D12Fence, D3D12_FENCE_FLAG_NONE};
 use windows::core::Interface;
 
-/// 0 off, 1 armed (waiting for a present), 2 collecting the frame.
+/// 0 off, 1 armed (waiting for an upscaler submission), 2 collecting the
+/// frame (everything sent between that upscaler and the next).
 static PHASE: AtomicU8 = AtomicU8::new(0);
 /// Recyclings are held back (from the start of collecting to the replay's end).
 static HOLDING: AtomicBool = AtomicBool::new(false);
+/// Presents seen while collecting (gives up after a few).
+static PRESENTS: AtomicU8 = AtomicU8::new(0);
 
 struct Com<T>(T);
 // SAFETY: D3D12 objects are free-threaded; the detached host lists are
@@ -134,15 +137,7 @@ fn release() {
 /// At each present of the title (`crate::vr::presented`).
 pub(crate) fn presented() {
     match PHASE.load(Ordering::Acquire) {
-        1 => {
-            {
-                let mut s = state().lock().unwrap_or_else(|e| e.into_inner());
-                s.0.sends.clear();
-                s.0.began = Some(Instant::now());
-            }
-            HOLDING.store(true, Ordering::Release);
-            PHASE.store(2, Ordering::Release);
-        }
+        2 if PRESENTS.fetch_add(1, Ordering::AcqRel) < 3 => {}
         2 => {
             // A whole frame went by without the upscaler (a loading screen,
             // a menu): nothing is replayed.
@@ -162,7 +157,24 @@ pub(crate) fn presented() {
 /// The title's lists went to host queue `queue` (`Host::send_lists`,
 /// `Host::send_groups`), on `queues[queue]` of `device`.
 pub(crate) fn sent(device: &ID3D12Device, queues: &[ID3D12CommandQueue], queue: usize, lists: &[Option<ID3D12CommandList>]) {
-    if PHASE.load(Ordering::Relaxed) != 2 {
+    let phase = PHASE.load(Ordering::Relaxed);
+    if phase == 1 {
+        // The frame before is through its upscaler: from here on, everything
+        // sent up to the next upscaler is one whole frame (its shadows and
+        // early passes included, which can be sent before the last present).
+        if is_upscaler(lists) {
+            {
+                let mut s = state().lock().unwrap_or_else(|e| e.into_inner());
+                s.0.sends.clear();
+                s.0.began = Some(Instant::now());
+            }
+            PRESENTS.store(0, Ordering::Release);
+            HOLDING.store(true, Ordering::Release);
+            PHASE.store(2, Ordering::Release);
+        }
+        return;
+    }
+    if phase != 2 {
         return;
     }
     if !is_upscaler(lists) {
@@ -199,17 +211,24 @@ pub(crate) fn sent(device: &ID3D12Device, queues: &[ID3D12CommandQueue], queue: 
         tracing::warn!("VR REPLAY {number}: no fence could be made; nothing replayed");
         return;
     };
-    st.fenced += 1;
+    st.fenced += 2;
+    let before = st.fenced - 1;
     let value = st.fenced;
     drop(s);
     let target = &queues[queue];
     let began = Instant::now();
+    // A fence before the replay, so its own time on the card is measured
+    // from when the queue reaches it, not from when it was sent (the frame's
+    // own work and the upscaler are still ahead of it on the queue).
+    // SAFETY: our queue and fence.
+    let signalled_before = unsafe { target.Signal(&fence, before) }.is_ok();
     // SAFETY: closed lists the queue has run already (kept from recycling
     // by the hold), our queue and fence.
     unsafe { crate::residency::execute(target, &all) };
-    let signalled = unsafe { target.Signal(&fence, value) }.is_ok();
+    let signalled = signalled_before && unsafe { target.Signal(&fence, value) }.is_ok();
     let mut done = false;
     let mut removed = false;
+    let mut reached: Option<Instant> = None;
     if signalled {
         let deadline = Instant::now() + Duration::from_secs(2);
         loop {
@@ -219,6 +238,9 @@ pub(crate) fn sent(device: &ID3D12Device, queues: &[ID3D12CommandQueue], queue: 
                 removed = true;
                 break;
             }
+            if reached.is_none() && v >= before {
+                reached = Some(Instant::now());
+            }
             if v >= value {
                 done = true;
                 break;
@@ -226,10 +248,13 @@ pub(crate) fn sent(device: &ID3D12Device, queues: &[ID3D12CommandQueue], queue: 
             if Instant::now() > deadline {
                 break;
             }
-            std::thread::sleep(Duration::from_micros(100));
+            // Not sleep: on Windows it rounds up to a millisecond or more.
+            std::thread::yield_now();
         }
     }
     let ms = began.elapsed().as_secs_f64() * 1000.0;
+    let own_ms = reached.map(|r| r.elapsed().as_secs_f64() * 1000.0);
+    let queued_ms = reached.map(|r| (r - began).as_secs_f64() * 1000.0).unwrap_or(ms);
     // SAFETY: a plain query.
     let reason = unsafe { device.GetDeviceRemovedReason() };
     if done || removed || !signalled {
@@ -255,9 +280,11 @@ pub(crate) fn sent(device: &ID3D12Device, queues: &[ID3D12CommandQueue], queue: 
         );
     } else if done {
         tracing::warn!(
-            "VR REPLAY {number}: OK, the frame's world ran a second time: {} submissions ({} lists) before the upscaler, {:.2} ms on the card (waited for), {:.1} ms into the frame; device fine",
+            "VR REPLAY {number}: OK, the frame's world ran a second time: {} submissions ({} lists) between two upscalers; the replay itself about {:.2} ms on the card (after {:.2} ms behind the frame's own work; {:.2} ms in all), collected over {:.1} ms; device fine",
             sends.len(),
             all.len(),
+            own_ms.unwrap_or(ms),
+            queued_ms,
             ms,
             since_ms
         );

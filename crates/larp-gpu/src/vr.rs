@@ -1354,7 +1354,7 @@ fn run() {
                 maps += 1;
                 crate::vrmap::arm(maps);
             }
-            if next.replay != settings.replay && maps_seen > 0 {
+            if next.replay != settings.replay && !settings.replay.is_empty() && maps_seen > 0 {
                 replays += 1;
                 crate::vrreplay::arm(replays);
             }
