@@ -1,0 +1,114 @@
+name: Mid-tier performance build
+
+# Builds vodka.exe from the perf-midtier branch (performance work for
+# mid-range PCs, e.g. 8-core CPU + RTX 3060) and publishes it as a GitHub
+# pre-release (vodka-midtier-win64.zip + SHA256SUMS.txt). The zip holds only
+# vodka.exe and its replacement shaders: extract it over a working VODKA
+# folder of the same version. No game files.
+#
+# Note: upstream's official release is built with LLVM PGO from profiles
+# that are not in the repository. This build is not, so compare it against
+# its own baseline build (the first release of this branch), not against
+# the official PGO zip.
+
+on:
+  push:
+    branches: [perf-midtier]
+    paths:
+      - 'apps/**'
+      - 'crates/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - '.github/workflows/perf-midtier-release.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: perf-midtier-release
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: windows-2025
+    timeout-minutes: 150
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Rust toolchain (pinned by rust-toolchain.toml)
+        run: |
+          rustup show active-toolchain
+          rustc --version
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: perf-midtier-x86_64-pc-windows-msvc
+
+      - name: Find dxc in the Windows SDK
+        run: |
+          $dxc = Get-ChildItem 'C:\Program Files (x86)\Windows Kits\10\bin' -Recurse -Filter dxc.exe -ErrorAction SilentlyContinue |
+            Where-Object { $_.FullName -match '\\x64\\dxc\.exe$' } |
+            Sort-Object { [version]($_.FullName -replace '.*\\bin\\([0-9.]+)\\.*', '$1') } -Descending |
+            Select-Object -First 1
+          if (-not $dxc) { throw 'dxc.exe not found in the Windows SDK' }
+          "DXC=$($dxc.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          Write-Host "Using $($dxc.FullName)"
+
+      - name: Build vodka.exe
+        env:
+          RUSTFLAGS: -C target-cpu=x86-64-v3
+        run: |
+          cargo build --release --locked -p larp --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { throw 'cargo build failed' }
+
+      - name: Package
+        run: |
+          $out = 'target\x86_64-pc-windows-msvc\release'
+          $pkg = 'dist\vodka-midtier'
+          New-Item -ItemType Directory -Force $pkg | Out-Null
+          Copy-Item "$out\vodka.exe" $pkg
+          # Replacement shaders, packaged as scripts\build-release.ps1 does.
+          $rs = Get-Content -Raw 'crates\larp-gpu\src\retired_shaders.rs'
+          $block = [regex]::Match(($rs -replace '(?m)//.*$', ''), '(?ms)^[ \t]*const RETIRED:\s*&\[&str\]\s*=\s*&\[(.*?)\];')
+          if (-not $block.Success) { throw 'RETIRED shader list not found' }
+          $retired = [regex]::Matches($block.Groups[1].Value, '"([0-9a-f]{16}\.(?:compute|pixel|vertex|mesh))"') | ForEach-Object { $_.Groups[1].Value }
+          $shaders = 'target\shader-replace'
+          New-Item -ItemType Directory -Force "$pkg\shader-replace\nvidia-od" | Out-Null
+          $kept = 0
+          foreach ($f in Get-ChildItem $shaders -File) {
+            if ($f.Name -notmatch '^[0-9a-f]{16}\.(compute|pixel|vertex|mesh)\.(dxil|views|interface)$') { continue }
+            if ($retired -contains [IO.Path]::GetFileNameWithoutExtension($f.Name)) { continue }
+            Copy-Item $f.FullName "$pkg\shader-replace\"
+            $kept++
+          }
+          $od = "$shaders\nvidia-od\191ecaed66eea3b1.compute.dxil"
+          if (Test-Path $od) { Copy-Item $od "$pkg\shader-replace\nvidia-od\" } else { Remove-Item "$pkg\shader-replace\nvidia-od" }
+          if ($kept -lt 1) { throw 'no replacement shaders were built' }
+          Write-Host "Packaged $kept replacement shader files ($($retired.Count) retired left out)"
+          @(
+            "VODKA mid-tier performance build (not PGO)"
+            "Source: https://github.com/${{ github.repository }}/tree/${{ github.sha }}"
+            "Built from commit ${{ github.sha }}"
+            "Licence of vodka.exe: GPL-3.0-or-later (see the source repository)"
+          ) | Set-Content "$pkg\BUILD.txt"
+          Compress-Archive -Path "$pkg\*" -DestinationPath dist\vodka-midtier-win64.zip -Force
+          $hash = (Get-FileHash dist\vodka-midtier-win64.zip -Algorithm SHA256).Hash.ToLower()
+          "$hash  vodka-midtier-win64.zip" | Set-Content dist\SHA256SUMS.txt -Encoding ascii
+          Get-Content dist\SHA256SUMS.txt
+
+      - name: Publish pre-release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $short = '${{ github.sha }}'.Substring(0, 7)
+          $tag = "midtier-$short"
+          $notes = "Untested performance test build for mid-range PCs, from $short (not PGO). Extract vodka-midtier-win64.zip over a working VODKA folder of the same version."
+          gh release create $tag dist\vodka-midtier-win64.zip dist\SHA256SUMS.txt `
+            -R ${{ github.repository }} --target ${{ github.sha }} --title "Mid-tier performance build $short" --notes $notes --prerelease
+          if ($LASTEXITCODE -ne 0) { throw 'release failed' }
