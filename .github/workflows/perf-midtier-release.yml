@@ -102,6 +102,24 @@ jobs:
           "$hash  vodka-midtier-win64.zip" | Set-Content dist\SHA256SUMS.txt -Encoding ascii
           Get-Content dist\SHA256SUMS.txt
 
+      - name: Build vodka.exe with the Tracy profiler client
+        env:
+          RUSTFLAGS: -C target-cpu=x86-64-v3
+        run: |
+          cargo build --release --locked -p larp --features tracy --target x86_64-pc-windows-msvc --target-dir target-tracy
+          if ($LASTEXITCODE -ne 0) { throw 'cargo build (tracy) failed' }
+          $pkg = 'dist\vodka-midtier-tracy'
+          New-Item -ItemType Directory -Force $pkg | Out-Null
+          Copy-Item 'target-tracy\x86_64-pc-windows-msvc\release\vodka.exe' $pkg
+          @(
+            "VODKA mid-tier build with the Tracy 0.14.1 profiler client (for profiling only; slightly slower)"
+            "Built from commit ${{ github.sha }}"
+            "Use with the Tracy 0.14.1 profiler: it listens on 127.0.0.1 only and gathers nothing until the profiler connects."
+          ) | Set-Content "$pkg\BUILD.txt"
+          Compress-Archive -Path "$pkg\*" -DestinationPath dist\vodka-midtier-tracy-win64.zip -Force
+          $hash = (Get-FileHash dist\vodka-midtier-tracy-win64.zip -Algorithm SHA256).Hash.ToLower()
+          "$hash  vodka-midtier-tracy-win64.zip" | Add-Content dist\SHA256SUMS.txt -Encoding ascii
+
       - name: Publish pre-release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -109,6 +127,6 @@ jobs:
           $short = '${{ github.sha }}'.Substring(0, 7)
           $tag = "midtier-$short"
           $notes = "Untested performance test build for mid-range PCs, from $short (not PGO). Extract vodka-midtier-win64.zip over a working VODKA folder of the same version."
-          gh release create $tag dist\vodka-midtier-win64.zip dist\SHA256SUMS.txt `
+          gh release create $tag dist\vodka-midtier-win64.zip dist\vodka-midtier-tracy-win64.zip dist\SHA256SUMS.txt `
             -R ${{ github.repository }} --target ${{ github.sha }} --title "Mid-tier performance build $short" --notes $notes --prerelease
           if ($LASTEXITCODE -ne 0) { throw 'release failed' }
